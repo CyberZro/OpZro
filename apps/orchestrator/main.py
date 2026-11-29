@@ -32,7 +32,11 @@ from ledger import (
     record_audit_event, record_review_transition,
 )
 from signatures import load_operator_public_keys
-from state_machine import Reason, TransitionDenied, require_engagement_id
+from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
+from transition_auth import (
+    TransitionCaller, identify_transition_caller, load_transition_callers,
+    validate_transition_callers,
+)
 
 Resources = Annotated[Services, Depends(services)]
 
@@ -121,14 +125,19 @@ def create_app(
     *, database_url: str | None = None, redis_url: str | None = None,
     trusted_public_keys: Mapping[str, Ed25519PublicKey] | None = None,
     m4_audit_token: str | None = None, audit_outbox_path: str | None = None,
+    transition_callers: tuple[TransitionCaller, ...] | None = None,
 ) -> FastAPI:
     keys = dict(trusted_public_keys) if trusted_public_keys is not None else load_operator_public_keys()
     audit_token = m4_audit_token if m4_audit_token is not None else os.getenv("M4_AUDIT_TOKEN")
     outbox_path = audit_outbox_path or os.getenv("ORCHESTRATOR_AUDIT_OUTBOX")
+    callers = validate_transition_callers(
+        transition_callers if transition_callers is not None else load_transition_callers()
+    )
+    bearer_scheme = HTTPBearer(auto_error=False)
 
     async def authenticate_m4(
         request: Request,
-        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))],
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     ) -> None:
         if (
             not audit_token or bearer is None or len(request.headers.getlist("authorization")) != 1
@@ -322,27 +331,45 @@ def create_app(
     @app.post(
         "/engagements/{id}/transition",
         responses={
+            401: {"description": "A non-human caller credential is missing or invalid."},
             403: {
                 "model": TransitionError,
-                "description": "A required human signature is missing or invalid, or an optional signature is invalid.",
+                "description": "The authenticated caller scope or a required transition signature is invalid.",
             },
             404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
             409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
             422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing plan binding."},
         },
     )
-    def transition(id: UUID, event: TransitionEvent, resources: Resources) -> ReviewResponse | StopResponse:
+    def transition(
+        id: UUID, event: TransitionEvent, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
-        Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
-        requires a trusted human signature, including manual reset after a halt.
+        Every human-attributed event requires its trusted operator signature.
+        AI_AGENT and SYSTEM events require a bearer identity scoped to the exact
+        actor, engagement, and edge. Entry to ROE_LOCKED, CONTROLLED_VALIDATION,
+        and COMPLETED_ARCHIVED remains human-only, including reset after a halt.
         Entry to CONTROLLED_VALIDATION also binds the approval to the stored
         plan in this engagement via approved_plan_id and approved_plan_hash.
         Applied transition event IDs cannot be reused within an engagement.
         Emergency stops use the idempotent killswitch handler regardless of the
         submitted source state.
         """
+        if event.actor_type != ActorType.HUMAN_OPERATOR:
+            if bearer is None or len(request.headers.getlist("authorization")) != 1:
+                raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+            caller = identify_transition_caller(bearer.credentials, callers)
+            if caller is None:
+                raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+            bound_event = caller.bind(id, event)
+            if bound_event is None:
+                raise TransitionDenied(Reason.CALLER_NOT_AUTHORIZED, 403)
+            event = bound_event
         if event.to_state == EngagementState.HALTED_KILLSWITCH:
+            if event.actor_type == ActorType.HUMAN_OPERATOR:
+                require_review_transition(event, keys)
             require_engagement_id(id, event)
             return killswitch(id, resources)
         with resources.database.connection() as conn:
