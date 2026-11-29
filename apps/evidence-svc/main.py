@@ -62,8 +62,9 @@ async def services(request: Request) -> Services:
 Resources = Annotated[Services, Depends(services)]
 
 
-def artifact(digest: str) -> Artifact:
-    return Artifact(sha256=digest, url=f"/artifacts/{digest}")
+def artifact(digest: str, engagement_id: UUID | None = None) -> Artifact:
+    prefix = f"/engagements/{engagement_id}" if engagement_id is not None else ""
+    return Artifact(sha256=digest, url=f"{prefix}/artifacts/{digest}")
 
 
 def create_app(*, root: Path | None = None, database_url: str | None = None) -> FastAPI:
@@ -107,9 +108,9 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
         response.status_code = 201 if created else 200
         return artifact(digest)
 
-    @app.get("/artifacts/{sha256}", response_class=FileResponse)
-    def download(sha256: Sha256Hex, resources: Resources) -> FileResponse:
-        if not resources.store.exists(sha256):
+    @app.get("/engagements/{engagement_id}/artifacts/{sha256}", response_class=FileResponse)
+    def download(engagement_id: UUID, sha256: Sha256Hex, resources: Resources) -> FileResponse:
+        if not resources.links.has_live_artifact_link(engagement_id, sha256) or not resources.store.exists(sha256):
             raise HTTPException(404, "Artifact not found")
         if not resources.store.verified(sha256):
             raise HTTPException(503, "Stored artifact failed integrity verification")
@@ -121,16 +122,16 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
     @app.post("/link")
     def link(body: Link, resources: Resources) -> Artifact:
         """Link an artifact to a ledger record and a finding in that record's engagement."""
-        resources.links.link(body.finding_id, body.sha256, body.record_hash, body.engagement_id)
-        return artifact(body.sha256)
+        owner = resources.links.link(body.finding_id, body.sha256, body.record_hash, body.engagement_id)
+        return artifact(body.sha256, owner)
 
     @app.get("/findings/{id:path}/evidence")
-    def finding_evidence(id: FindingId, resources: Resources, engagement_id: UUID | None = None) -> list[Artifact]:
-        """Supply engagement_id when different engagements use the same finding ID."""
-        return [artifact(digest) for digest in resources.links.artifacts(id, engagement_id)]
+    def finding_evidence(id: FindingId, resources: Resources, engagement_id: UUID) -> list[Artifact]:
+        owner, digests = resources.links.artifacts_with_owner(id, engagement_id)
+        return [] if owner is None else [artifact(digest, owner) for digest in digests]
 
     @app.post("/findings/{id:path}/verify-evidence")
-    def verify_evidence(id: FindingId, resources: Resources, engagement_id: UUID | None = None) -> EvidenceCheck:
+    def verify_evidence(id: FindingId, resources: Resources, engagement_id: UUID) -> EvidenceCheck:
         """Check the evidence prerequisite without changing the finding's status."""
         return EvidenceCheck(ok=resources.links.has_linked_evidence(id, engagement_id))
 

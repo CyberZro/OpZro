@@ -27,6 +27,11 @@ def artifact_reference(data: bytes) -> dict[str, str]:
     return {"sha256": digest, "url": f"/artifacts/{digest}"}
 
 
+def scoped_artifact_reference(data: bytes, engagement_id: UUID) -> dict[str, str]:
+    digest = hashlib.sha256(data).hexdigest()
+    return {"sha256": digest, "url": f"/engagements/{engagement_id}/artifacts/{digest}"}
+
+
 def status(database: str, engagement_id: UUID, finding_id: str) -> str:
     with psycopg.connect(database) as conn:
         result = conn.execute(
@@ -37,7 +42,7 @@ def status(database: str, engagement_id: UUID, finding_id: str) -> str:
         return str(result[0])
 
 
-def test_rust_consumer_put_and_stable_har_url(client: TestClient) -> None:
+def test_rust_consumer_put_does_not_publish_unlinked_bytes(client: TestClient) -> None:
     raw = HAR.read_bytes()
     reference = artifact_reference(raw)
     # EvidenceClient sends raw bytes, with Content-Type as its only application header.
@@ -45,10 +50,8 @@ def test_rust_consumer_put_and_stable_har_url(client: TestClient) -> None:
         upload = client.put("/artifacts", content=raw, headers=OCTETS, follow_redirects=False)
         assert upload.status_code == expected_status, upload.text
         assert upload.json() == reference
-        download = client.get(reference["url"], follow_redirects=False)
-        assert download.status_code == 200
-        assert download.content == raw
     missing = artifact_reference(b"never uploaded")
+    assert client.get(reference["url"]).status_code == 404
     assert client.get(missing["url"]).status_code == 404
 
 
@@ -64,7 +67,7 @@ def test_concurrent_duplicate_puts_publish_one_new_object(client: TestClient) ->
     with ThreadPoolExecutor(max_workers=4) as workers:
         statuses = sorted(workers.map(upload, range(8)))
     assert statuses == [200] * 7 + [201]
-    assert client.get(reference["url"]).content == raw
+    assert client.get(reference["url"]).status_code == 404
 
 
 def test_invalid_link_values_return_422_without_echoing_input(client: TestClient) -> None:
@@ -81,30 +84,34 @@ def test_link_and_verify_never_promote_finding(
 ) -> None:
     seed = seed_ledger(migrated_database)
     finding_url = f"/findings/{seed.finding_id}"
+    scope = {"engagement_id": str(seed.engagement_id)}
     original = status(migrated_database, seed.engagement_id, seed.finding_id)
     assert original == "HYPOTHESIS"
-    listing = client.get(f"{finding_url}/evidence")
+    listing = client.get(f"{finding_url}/evidence", params=scope)
     assert listing.status_code == 200 and listing.json() == []
-    before = client.post(f"{finding_url}/verify-evidence")
+    before = client.post(f"{finding_url}/verify-evidence", params=scope)
     assert before.status_code == 200 and before.json() == {"ok": False}
     assert status(migrated_database, seed.engagement_id, seed.finding_id) == original
 
     raw = HAR.read_bytes()
     reference = artifact_reference(raw)
+    scoped_reference = scoped_artifact_reference(raw, seed.engagement_id)
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
     link = {"finding_id": seed.finding_id, "sha256": reference["sha256"],
             "record_hash": seed.transition_hash}
     for _ in range(2):
         response = client.post("/link", json=link)
         assert response.status_code == 200, response.text
+        assert response.json() == scoped_reference
         assert status(migrated_database, seed.engagement_id, seed.finding_id) == original
 
     # A fresh application using the same storage must see the committed evidence.
     with TestClient(create_app(root=tmp_path, database_url=migrated_database)) as reopened:
-        listing = reopened.get(f"{finding_url}/evidence")
-        assert listing.status_code == 200 and listing.json() == [reference]
-        assert reopened.get(reference["url"]).content == raw
-        verified = reopened.post(f"{finding_url}/verify-evidence")
+        listing = reopened.get(f"{finding_url}/evidence", params=scope)
+        assert listing.status_code == 200 and listing.json() == [scoped_reference]
+        assert reopened.get(scoped_reference["url"]).content == raw
+        assert reopened.get(reference["url"]).status_code == 404
+        verified = reopened.post(f"{finding_url}/verify-evidence", params=scope)
         assert verified.status_code == 200 and verified.json() == {"ok": True}
     assert status(migrated_database, seed.engagement_id, seed.finding_id) == original
 
@@ -127,8 +134,9 @@ def test_unknown_and_cross_engagement_references_create_no_link(
         assert response.status_code == 404, (change, response.text)
     for item in (seed, foreign):
         url = f"/findings/{item.finding_id}"
-        assert client.get(f"{url}/evidence").json() == []
-        assert client.post(f"{url}/verify-evidence").json() == {"ok": False}
+        scope = {"engagement_id": str(item.engagement_id)}
+        assert client.get(f"{url}/evidence", params=scope).json() == []
+        assert client.post(f"{url}/verify-evidence", params=scope).json() == {"ok": False}
         assert status(migrated_database, item.engagement_id, item.finding_id) == "HYPOTHESIS"
 
 
@@ -143,16 +151,23 @@ def test_record_hash_scopes_link_and_ambiguous_finding_reads_require_scope(
     link = {"finding_id": first.finding_id, "sha256": reference["sha256"],
             "record_hash": first.audit_hash}
     url = f"/findings/{first.finding_id}"
-    assert client.get(f"{url}/evidence").status_code == 409
-    assert client.post(f"{url}/verify-evidence").status_code == 409
+    assert client.get(f"{url}/evidence").status_code == 422
+    assert client.post(f"{url}/verify-evidence").status_code == 422
     inferred = client.post("/link", json=link)
     assert inferred.status_code == 200, inferred.text
+    first_reference = scoped_artifact_reference(raw, first.engagement_id)
+    assert inferred.json() == first_reference
     accepted = client.post("/link", json=link | {"engagement_id": str(first.engagement_id)})
     assert accepted.status_code == 200, accepted.text
-    for seed, expected in ((first, [reference]), (second, [])):
+    assert accepted.json() == first_reference
+    for seed, expected in ((first, [first_reference]), (second, [])):
         scope = {"engagement_id": str(seed.engagement_id)}
         listing = client.get(f"{url}/evidence", params=scope)
         assert listing.status_code == 200 and listing.json() == expected
         verification = client.post(f"{url}/verify-evidence", params=scope)
         assert verification.status_code == 200 and verification.json() == {"ok": bool(expected)}
         assert status(migrated_database, seed.engagement_id, seed.finding_id) == "HYPOTHESIS"
+    assert client.get(first_reference["url"]).content == raw
+    foreign_path = f"/engagements/{second.engagement_id}/artifacts/{reference['sha256']}"
+    assert client.get(foreign_path).status_code == 404
+    assert client.get(reference["url"]).status_code == 404

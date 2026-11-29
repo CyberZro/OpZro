@@ -533,7 +533,7 @@ def main() -> int:
                 require(event.actor_id == "scoped-proxy" and event.actor_kind == ActorType.SYSTEM, "audit actor")
                 digest = event.payload["evidence_sha256"]
                 connection = http.client.HTTPConnection("127.0.0.1", evidence_port, timeout=5)
-                connection.request("GET", f"/artifacts/{digest}")
+                connection.request("GET", f"/engagements/{engagement}/artifacts/{digest}")
                 response = connection.getresponse()
                 artifact_bytes = response.read()
                 connection.close()

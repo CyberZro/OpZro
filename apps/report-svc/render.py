@@ -105,7 +105,10 @@ def _score(finding: ReportFinding) -> str:
 
 
 def _evidence_paths(links: Sequence[str]) -> list[Paragraph]:
-    if any(not re.fullmatch(r"/artifacts/[0-9a-f]{64}", link) for link in links):
+    if any(not re.fullmatch(
+        r"/engagements/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/artifacts/[0-9a-f]{64}",
+        link,
+    ) for link in links):
         raise ValueError("Invalid M7 evidence path")
     return [Paragraph(link, "evidence") for link in sorted(links)]
 

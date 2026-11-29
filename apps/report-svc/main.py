@@ -219,7 +219,7 @@ def finding_evidence(finding: Finding, evidence: str, client: httpx.Client) -> t
     encoded = quote(finding.id, safe="")
     url = f"{evidence}/findings/{encoded}/evidence?engagement_id={finding.engagement_id}"
     links = get_rows(client, url, EvidenceLink)
-    if any(link.url != f"/artifacts/{link.sha256}" for link in links):
+    if any(link.url != f"/engagements/{finding.engagement_id}/artifacts/{link.sha256}" for link in links):
         raise HTTPException(502, "Invalid evidence artifact reference")
     return tuple(sorted({link.url for link in links}))
 
@@ -244,7 +244,7 @@ def citation(chain_id: str, position: int, finding_id: str) -> str:
 
 
 def verify_artifact(client: httpx.Client, evidence: str, path: str, context: str) -> None:
-    digest = path.removeprefix("/artifacts/")
+    digest = path.rsplit("/", 1)[-1]
     hasher = sha256()
     try:
         with client.stream("GET", f"{evidence}{path}", headers={"Accept-Encoding": "identity"}) as response:
@@ -274,10 +274,13 @@ def report_chains(
             notes = review.findings.get(hop.finding_id, ReviewedFinding())
             links = finding.evidence_links
             if notes.evidence_sha256s is not None:
-                links = tuple(sorted({f"/artifacts/{digest}" for digest in notes.evidence_sha256s}))
+                links = tuple(sorted({
+                    f"/engagements/{review.engagement_id}/artifacts/{digest}"
+                    for digest in notes.evidence_sha256s
+                }))
                 for link in links:
                     if link not in finding.evidence_links:
-                        digest = link.removeprefix("/artifacts/")
+                        digest = link.rsplit("/", 1)[-1]
                         raise HTTPException(409, f"{context}: M7 artifact {digest} is absent from linked evidence")
             if not links:
                 raise HTTPException(409, f"{context}: no resolvable M7 ledger-linked evidence artifacts")
