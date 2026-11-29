@@ -63,7 +63,7 @@ class LinkIndex:
 
     def link(
         self, finding_id: str, sha256: str, record_hash: str, engagement_id: UUID | None = None,
-    ) -> None:
+    ) -> UUID:
         if not re.fullmatch(r"[0-9a-f]{64}", record_hash) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise MissingEvidence("Invalid evidence reference")
         with psycopg.connect(self._database_url) as conn:
@@ -87,8 +87,9 @@ class LinkIndex:
                    VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
                 (str(rows[0][0]), finding_id, sha256, record_hash),
             )
+        return UUID(str(rows[0][0]))
 
-    def _candidates(self, finding_id: str, engagement_id: UUID | None) -> list[str]:
+    def _candidates(self, finding_id: str, engagement_id: UUID | None) -> tuple[UUID | None, list[str]]:
         with psycopg.connect(self._database_url) as conn:
             conn.read_only = True
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
@@ -98,7 +99,7 @@ class LinkIndex:
                 (finding_id, engagement_id, engagement_id),
             ).fetchall()
             if not owners:
-                return []
+                return None, []
             if len(owners) > 1:
                 raise AmbiguousFinding("Specify engagement_id for this finding ID")
             owner = owners[0][0]
@@ -109,7 +110,7 @@ class LinkIndex:
                     (str(owner), finding_id),
                 ).fetchall()
             if not links:
-                return []
+                return owner, []
             hashes = list({record_hash for _, record_hash in links})
             rows = conn.execute(
                 """SELECT record_hash FROM immutable_audit_log
@@ -118,13 +119,56 @@ class LinkIndex:
                 (owner, hashes),
             ).fetchall()
             live = {row[0] for row in rows}
-        return sorted({digest for digest, record_hash in links if record_hash in live})
+        return owner, sorted({digest for digest, record_hash in links if record_hash in live})
+
+    def artifacts_with_owner(
+        self, finding_id: str, engagement_id: UUID | None = None,
+    ) -> tuple[UUID | None, list[str]]:
+        owner, candidates = self._candidates(finding_id, engagement_id)
+        return owner, [digest for digest in candidates if self._store.verified(digest)]
 
     def artifacts(self, finding_id: str, engagement_id: UUID | None = None) -> list[str]:
-        return [
-            digest for digest in self._candidates(finding_id, engagement_id)
-            if self._store.verified(digest)
-        ]
+        return self.artifacts_with_owner(finding_id, engagement_id)[1]
 
     def has_linked_evidence(self, finding_id: str, engagement_id: UUID | None = None) -> bool:
-        return any(self._store.verified(digest) for digest in self._candidates(finding_id, engagement_id))
+        return bool(self.artifacts(finding_id, engagement_id))
+
+    def has_live_artifact_link(self, engagement_id: UUID, sha256: str) -> bool:
+        """Require an authoritative ledger association before a CAS object can be read."""
+        with psycopg.connect(self._database_url) as conn:
+            conn.read_only = True
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            direct = conn.execute(
+                """SELECT 1 FROM immutable_audit_log
+                   WHERE engagement_id = %s
+                     AND payload->>'event_type' = 'PROXY_REQUEST_COMPLETED'
+                     AND payload->>'actor_kind' = 'SYSTEM'
+                     AND payload->>'actor_id' = 'scoped-proxy'
+                     AND payload->'payload'->>'evidence_sha256' = %s
+                     AND payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+                   LIMIT 1""",
+                (engagement_id, sha256),
+            ).fetchone()
+            if direct is not None:
+                return True
+            with closing(self._open_index()) as db:
+                links = db.execute(
+                    """SELECT finding_id, record_hash FROM evidence_links
+                       WHERE engagement_id = ? AND sha256 = ?""",
+                    (str(engagement_id), sha256),
+                ).fetchall()
+            if not links:
+                return False
+            finding_ids = list({finding_id for finding_id, _ in links})
+            record_hashes = list({record_hash for _, record_hash in links})
+            rows = conn.execute(
+                """SELECT f.id, l.record_hash
+                   FROM findings f
+                   JOIN immutable_audit_log l ON l.engagement_id = f.engagement_id
+                   WHERE f.engagement_id = %s
+                     AND f.id = ANY(%s::text[])
+                     AND l.record_hash = ANY(%s::char(64)[])
+                   GROUP BY f.id, l.record_hash HAVING count(*) = 1""",
+                (engagement_id, finding_ids, record_hashes),
+            ).fetchall()
+        return bool(set(links).intersection(rows))

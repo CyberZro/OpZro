@@ -47,16 +47,21 @@ class Seed:
     audit_hash: str
 
 
-def seed_ledger(database_url: str, finding_id: str = "F-1") -> Seed:
+def seed_ledger(database_url: str, finding_id: str = "F-1", evidence_sha256: str | None = None) -> Seed:
     engagement = uuid4()
     common = {"event_id": str(uuid4()), "engagement_id": str(engagement), "occurred_at": "2026-01-01T00:00:00Z"}
     transition = {
         **common, "from_state": "EVIDENCE_VERIFICATION", "to_state": "REMEDIATION_SYNTHESIS",
         "actor_type": "HUMAN_OPERATOR", "actor_id": "reviewer", "hitl_signature": None,
     }
+    audit_payload: dict[str, object] = {"reason": "SCOPE_DENIED"}
+    if evidence_sha256 is not None:
+        audit_payload["evidence_sha256"] = evidence_sha256
+        audit_payload["evidence_acknowledged"] = True
     audit = {
         **common, "event_id": str(uuid4()), "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
-        "event_type": "policy.denied", "payload": {"reason": "SCOPE_DENIED"},
+        "event_type": "PROXY_REQUEST_COMPLETED" if evidence_sha256 is not None else "policy.denied",
+        "payload": audit_payload,
     }
     digests: list[str] = []
     with psycopg.connect(database_url) as conn:
@@ -146,6 +151,20 @@ def test_shared_finding_id_requires_owner_on_lookup(migrated_database: str, tmp_
         index.has_linked_evidence(left.finding_id)
     assert index.artifacts(left.finding_id, left.engagement_id) == [digest]
     assert not index.has_linked_evidence(right.finding_id, right.engagement_id)
+    assert index.has_live_artifact_link(left.engagement_id, digest)
+    assert not index.has_live_artifact_link(right.engagement_id, digest)
+
+
+def test_ledger_payload_scopes_artifact_without_finding_link(migrated_database: str, tmp_path: Path) -> None:
+    raw = b"proxy evidence"
+    digest = hashlib.sha256(raw).hexdigest()
+    owner = seed_ledger(migrated_database, evidence_sha256=digest)
+    other = seed_ledger(migrated_database)
+    store = ArtifactStore(tmp_path)
+    assert upload(store, raw) == digest
+    index = LinkIndex(tmp_path, migrated_database, store)
+    assert index.has_live_artifact_link(owner.engagement_id, digest)
+    assert not index.has_live_artifact_link(other.engagement_id, digest)
 
 
 def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: Path) -> None:
@@ -161,6 +180,7 @@ def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: P
         with pytest.raises(MissingEvidence):
             index.link(name, artifact, record)
     index.link(seed.finding_id, digest, seed.transition_hash)
+    assert index.has_live_artifact_link(seed.engagement_id, digest)
     blob = store.path_for(digest)
     blob.write_bytes(b"wrong content")
     assert not index.has_linked_evidence(seed.finding_id)
@@ -176,6 +196,7 @@ def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: P
         conn.execute("DELETE FROM findings WHERE engagement_id = %s", (seed.engagement_id,))
     assert index.artifacts(seed.finding_id) == []
     assert not index.has_linked_evidence(seed.finding_id)
+    assert not index.has_live_artifact_link(seed.engagement_id, digest)
 
 
 def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path: Path) -> None:
@@ -194,3 +215,4 @@ def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path:
     with pytest.raises(MissingEvidence):
         index.link(seed.finding_id, digest, seed.audit_hash)
     assert not index.has_linked_evidence(seed.finding_id)
+    assert not index.has_live_artifact_link(seed.engagement_id, digest)

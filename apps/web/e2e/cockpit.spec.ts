@@ -194,7 +194,7 @@ test('withholds the evidence download if the returned bytes fail SHA-256 verific
   await page.getByRole('textbox', { name: 'Finding ID', exact: true }).fill('m10-finding')
   await page.getByRole('button', { name: 'Find evidence', exact: true }).click()
   await expect(page.getByText(artifactSha256, { exact: true })).toBeVisible()
-  await page.route(`${origin}/api/evidence/artifacts/${artifactSha256}`, async route => {
+  await page.route(`${origin}/api/evidence/engagements/${reviewId}/artifacts/${artifactSha256}`, async route => {
     const response = await route.fetch({ maxRedirects: 0 })
     const altered = await response.body()
     altered.writeUInt8(altered.readUInt8(0) ^ 1, 0)

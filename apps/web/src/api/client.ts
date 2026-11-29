@@ -387,15 +387,19 @@ export async function getFindingEvidence(engagementId: string, findingId: string
   const result = parseJson(await request('evidence', `/findings/${encodeURIComponent(findingId)}/evidence?engagement_id=${id}`, { signal }))
   if (!Array.isArray(result)) invalidResponse()
   return result.map((item: unknown) => {
-    if (!isObject(item) || !isDigest(item.sha256) || item.url !== `/artifacts/${item.sha256}`) invalidResponse()
+    if (!isObject(item) || !isDigest(item.sha256)
+        || item.url !== `/engagements/${id}/artifacts/${item.sha256}`) invalidResponse()
     return { sha256: item.sha256, url: item.url }
   })
 }
 
-export async function downloadVerifiedArtifact(sha256: string, signal?: AbortSignal): Promise<Blob> {
+export async function downloadVerifiedArtifact(
+  engagementId: string, sha256: string, signal?: AbortSignal,
+): Promise<Blob> {
+  const id = normalizeEngagementId(engagementId)
   if (!isDigest(sha256)) throw new Error('Invalid artifact SHA-256 digest.')
   if (!globalThis.crypto?.subtle) throw new Error('Evidence verification requires a secure browser context.')
-  const bytes = await request('evidence', `/artifacts/${sha256}`, { artifact: true, signal })
+  const bytes = await request('evidence', `/engagements/${id}/artifacts/${sha256}`, { artifact: true, signal })
   if (!await matchesDigest(bytes, sha256, signal)) throw new ApiError(502, 'ARTIFACT_INTEGRITY')
   return new Blob([bytes], { type: 'application/octet-stream' })
 }

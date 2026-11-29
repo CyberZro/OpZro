@@ -45,7 +45,7 @@ function LinkedArtifacts({ engagementId, findingId }: { engagementId: string; fi
     inFlight.current = controller;
     setVerification({ kind: "pending", digest });
     try {
-      const verified = await downloadVerifiedArtifact(digest, controller.signal);
+      const verified = await downloadVerifiedArtifact(engagementId, digest, controller.signal);
       if (controller.signal.aborted) return;
       const url = URL.createObjectURL(verified);
       objectUrl.current = url;

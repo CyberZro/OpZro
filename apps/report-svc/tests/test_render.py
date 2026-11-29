@@ -19,9 +19,9 @@ from pypdf import PdfReader
 from render import NarrativeHop, ReportChain, ReportData, ReportFinding, Section, render_report
 
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-ARTIFACT = "/artifacts/" + "ae" * 32
-SECOND_ARTIFACT = "/artifacts/" + "b4" * 32
 OWNER = "d01269c1-1180-454b-b41e-499db0484bbc"
+ARTIFACT = f"/engagements/{OWNER}/artifacts/" + "ae" * 32
+SECOND_ARTIFACT = f"/engagements/{OWNER}/artifacts/" + "b4" * 32
 VECTOR = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H"
 ENTRY = UUID("11111111-1111-4111-8111-111111111111")
 INTERMEDIATE = UUID("22222222-2222-4222-8222-222222222222")

@@ -30,6 +30,7 @@ DIGEST = hashlib.sha256(b"stored synthetic evidence").hexdigest()
 FINDINGS_PATH = f"/engagements/{OWNER}/findings"
 LEDGER_PATH = f"/engagements/{OWNER}/ledger"
 EVIDENCE_PATH = f"/findings/{FINDING}/evidence"
+ARTIFACT_PREFIX = f"/engagements/{OWNER}/artifacts/"
 FIXTURES = Path(__file__).resolve().parents[3] / "tests/fixtures"
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 CHAIN_ID = "review-chain-01"
@@ -122,9 +123,9 @@ class SourceFixture:
                 assert request.url.params.get("engagement_id") == str(OWNER)
                 finding_id = path.removeprefix("/findings/").removesuffix("/evidence")
                 return httpx.Response(200, json=self.evidence[finding_id])
-            if path.startswith("/artifacts/"):
+            if path.startswith(ARTIFACT_PREFIX):
                 assert not request.url.params
-                content = self.artifacts.get(path.removeprefix("/artifacts/"))
+                content = self.artifacts.get(path.removeprefix(ARTIFACT_PREFIX))
                 return httpx.Response(404) if content is None else httpx.Response(200, content=content)
         pytest.fail(f"Unexpected service request {request.method} {request.url}")
 
@@ -167,7 +168,7 @@ def source(tmp_path: Path) -> SourceFixture:
         directory, key, manifest,
         [{"id": FINDING, "engagement_id": str(OWNER), "title": "Recorded review finding",
           "confidence_score": 0.92, "cvss_score": None, "status": "CONFIRMED"}],
-        ledger_rows(key), {FINDING: [{"sha256": DIGEST, "url": f"/artifacts/{DIGEST}"}]},
+        ledger_rows(key), {FINDING: [{"sha256": DIGEST, "url": ARTIFACT_PREFIX + DIGEST}]},
     )
 
 
@@ -204,7 +205,7 @@ def chain_source(source: SourceFixture) -> SourceFixture:
             content = f"Synthetic reviewed observation {finding_id} record {evidence_number}".encode()
             digest = hashlib.sha256(content).hexdigest()
             source.artifacts[digest] = content
-            links.append({"sha256": digest, "url": f"/artifacts/{digest}"})
+            links.append({"sha256": digest, "url": ARTIFACT_PREFIX + digest})
         source.evidence[finding_id] = links
         notes[finding_id] = {
             "technique_summary": f"The assessment ledger records observation {number}.",
@@ -439,8 +440,8 @@ def test_attack_chain_narrative_renders_all_verified_hops(chain_source: SourceFi
 
     nodes = chain_source.chain_paths[0].node_ids
     assert chain_source.graph_requests == [{"engagement_id": str(OWNER), "src": str(nodes[0]), "dst": str(nodes[-1])}]
-    assert sorted(request.url.path for request in chain_source.requests if request.url.path.startswith("/artifacts/")) == [
-        f"/artifacts/{digest}" for digest in sorted(chain_source.artifacts)
+    assert sorted(request.url.path for request in chain_source.requests if request.url.path.startswith(ARTIFACT_PREFIX)) == [
+        ARTIFACT_PREFIX + digest for digest in sorted(chain_source.artifacts)
     ]
     for text in texts:
         assert all(label in text for label in ("Attack narratives", CHAIN_ID, "CHAIN_DERIVED", "OPERATOR_PROVIDED"))
