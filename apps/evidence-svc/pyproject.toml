@@ -19,6 +19,12 @@ test = ["httpx>=0.27,<1", "mypy>=1.11", "pytest>=8"]
 # Run uvicorn main:app on the trusted service network. EVIDENCE_ROOT is a
 # private local filesystem directory for both the objects and their link index.
 # DATABASE_URL needs SELECT on findings and immutable_audit_log.
+# Receiver-owned resource limits default to 8 MiB per artifact, 8 GiB total,
+# a 256 MiB disk reserve, eight concurrent uploads, 600 uploads per minute and
+# a ten-second deadline. Override them with EVIDENCE_MAX_ARTIFACT_BYTES,
+# EVIDENCE_MAX_STORE_BYTES, EVIDENCE_MIN_FREE_BYTES,
+# EVIDENCE_MAX_CONCURRENT_UPLOADS, EVIDENCE_UPLOADS_PER_MINUTE and
+# EVIDENCE_UPLOAD_TIMEOUT_SECONDS.
 # Tests use a disposable EVIDENCE_TEST_DATABASE_URL with schema creation rights.
 [tool.uv.sources]
 redops-contracts = { path = "../../packages/contracts-py" }
