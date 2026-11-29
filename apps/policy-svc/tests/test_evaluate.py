@@ -1,5 +1,6 @@
 """Policy decisions against real Rego and Redis, with an isolated orchestrator response."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -7,7 +8,7 @@ import shutil
 import socket
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -18,12 +19,13 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from redis import Redis
 
-from main import AccountStore, create_app
+from main import AccountStore, RequestBodyLimitMiddleware, create_app
 
 ROOT = Path(__file__).resolve().parents[3]
 ROE = ROOT / "tests/fixtures/roe_sample.json"
@@ -237,6 +239,70 @@ def test_strict_request_shape(sandbox: Sandbox) -> None:
         for bad_host in (b"\xff", rb"\ud800"):
             corrupted = wire.replace(b"api.staging.example.com", bad_host)
             decision(client.post("/evaluate", content=corrupted, headers={"content-type": "application/json"}), False)
+
+
+def test_request_body_limit_counts_declared_chunked_and_underreported_input() -> None:
+    async def check() -> None:
+        consumed: list[bytes] = []
+        app = FastAPI()
+
+        @app.post("/")
+        async def consume(request: Request) -> Response:
+            body = await request.body()
+            consumed.append(body)
+            return Response(content=body)
+
+        app.add_middleware(RequestBodyLimitMiddleware, max_bytes=8, timeout_seconds=1)
+
+        async def chunks(*parts: bytes) -> AsyncIterator[bytes]:
+            for part in parts:
+                yield part
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            declared = await client.post("/", content=b"", headers={"content-length": "9"})
+            chunked = await client.post("/", content=chunks(b"1234", b"56789"))
+            underreported = await client.post(
+                "/", content=chunks(b"1234", b"56789"), headers={"content-length": "1"},
+            )
+            accepted = await client.post("/", content=chunks(b"1234", b"5678"))
+
+        assert [declared.status_code, chunked.status_code, underreported.status_code] == [413, 413, 413]
+        assert declared.json() == chunked.json() == underreported.json() == {
+            "detail": "REQUEST_BODY_TOO_LARGE",
+        }
+        assert accepted.status_code == 200 and accepted.content == b"12345678"
+        assert consumed == [b"12345678"]
+
+    asyncio.run(check())
+
+
+def test_request_body_limit_times_out_before_dispatch() -> None:
+    async def check() -> None:
+        consumed: list[bytes] = []
+        app = FastAPI()
+
+        @app.post("/")
+        async def consume(request: Request) -> Response:
+            body = await request.body()
+            consumed.append(body)
+            return Response(content=body)
+
+        app.add_middleware(RequestBodyLimitMiddleware, max_bytes=8, timeout_seconds=0.01)
+
+        async def stalled() -> AsyncIterator[bytes]:
+            yield b"1234"
+            await asyncio.Event().wait()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post("/", content=stalled())
+
+        assert response.status_code == 408
+        assert response.json() == {"detail": "REQUEST_BODY_TIMEOUT"}
+        assert consumed == []
+
+    asyncio.run(check())
 
 
 json_values = st.recursive(
