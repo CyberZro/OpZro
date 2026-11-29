@@ -572,17 +572,17 @@ def create_app(
             return JSONResponse(status_code=422, content={"detail": "INVALID_SETTLEMENT"})
         return JSONResponse(content=Decision(reason="INVALID_REQUEST").model_dump())
 
-    def authenticate_observer(request: Request) -> None:
+    def authenticate_m4(request: Request) -> None:
         token = os.environ.get("M4_AUDIT_TOKEN")
         if not token:
-            raise HTTPException(status_code=503, detail="SETTLEMENT_AUTH_UNAVAILABLE")
+            raise HTTPException(status_code=503, detail="M4_AUTH_UNAVAILABLE")
         supplied = request.headers.getlist("authorization")
         if len(supplied) != 1 or not secrets.compare_digest(
             supplied[0].encode("utf-8"), ("Bearer " + token).encode("utf-8"),
         ):
             raise HTTPException(status_code=401, detail="UNAUTHORIZED")
 
-    @app.post("/settlements", dependencies=[Depends(authenticate_observer), Depends(validate_wire)])
+    @app.post("/settlements", dependencies=[Depends(authenticate_m4), Depends(validate_wire)])
     def settle(batch: SettlementBatch, request: Request) -> SettlementResponse:
         store: AccountStore = request.app.state.accounting
         try:
@@ -595,7 +595,7 @@ def create_app(
 
     @app.post(
         "/evaluate",
-        dependencies=[Depends(validate_wire)],
+        dependencies=[Depends(authenticate_m4), Depends(validate_wire)],
         responses={200: {"headers": {"X-Policy-Reservation": {
             "description": "Accounting receipt returned for an allowed evaluation.",
             "schema": {"type": "string", "format": "uuid"},

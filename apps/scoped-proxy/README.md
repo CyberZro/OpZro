@@ -27,7 +27,10 @@ The registry owner verifies RoE authorization before provisioning, following
 M3's existing registry contract. Provision M3 accounting once through
 `AccountStore.initialize`. The proxy loads manifests and origin roots at startup;
 restart it after changing those files. M3 still checks its current registry and
-engagement state on every admission. A missing or invalid workspace fails closed.
+engagement state on every admission. M4 authenticates each admission and
+settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
+never sent as an unauthenticated policy request. A missing or invalid workspace
+fails closed.
 
 Plain HTTP uses absolute-form request targets. CONNECT requires an explicit
 host and port; decrypted requests stay bound to that authority and engagement.

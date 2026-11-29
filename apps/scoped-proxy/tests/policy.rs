@@ -18,20 +18,20 @@ use uuid::Uuid;
 
 const ID: &str = "93939393-3232-4242-8181-121212121212";
 const RECEIPT: &str = "301a8a70-da65-4c3a-a8e9-b1483cd3bd81";
+const M4_TOKEN: &str = "loopback-test-only";
 
 #[tokio::test]
 async fn records_policy_denial_for_the_bound_engagement() {
     let audit = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (service, _calls) = service(
+    let (service, mut calls) = service(
         StatusCode::OK,
         json!({"allow":false,"reason":"SCOPE_DENIED"}).to_string(),
         &[],
     )
     .await;
-    let token = "loopback-test-only";
     let client = PolicyClient::new(&format!("http://{}", audit.local_addr().unwrap()), &service)
         .unwrap()
-        .with_audit_token(token)
+        .with_audit_token(M4_TOKEN)
         .unwrap();
     let (digest, raw) = fixture_manifest();
     let id = Uuid::parse_str(ID).unwrap();
@@ -40,7 +40,7 @@ async fn records_policy_denial_for_the_bound_engagement() {
     let (decision, audit) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
         tokio::join!(
             client.evaluate(&manifest, &input),
-            mock_audit::acknowledge_audit(&audit, id, token)
+            mock_audit::acknowledge_audit(&audit, id, M4_TOKEN)
         )
     })
     .await
@@ -50,6 +50,10 @@ async fn records_policy_denial_for_the_bound_engagement() {
         Err(EvaluationError::Denied("SCOPE_DENIED".into()))
     );
     assert_eq!(audit["event_type"], "POLICY_DENIED");
+    assert_eq!(
+        calls.recv().await.unwrap().authorization.as_deref(),
+        Some("Bearer loopback-test-only")
+    );
     assert_eq!(
         audit["payload"],
         json!({
@@ -61,6 +65,7 @@ async fn records_policy_denial_for_the_bound_engagement() {
 struct Received {
     method: hyper::Method,
     path: String,
+    authorization: Option<String>,
     body: Bytes,
 }
 
@@ -89,6 +94,10 @@ async fn service(
                 let call = Received {
                     method: parts.method,
                     path: parts.uri.to_string(),
+                    authorization: parts
+                        .headers
+                        .get(hyper::header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap().to_owned()),
                     body: body.collect().await.unwrap().to_bytes(),
                 };
                 let _ = tx.send(call).await;
@@ -128,7 +137,10 @@ async fn sends_exact_evaluation_and_returns_reservation() {
         &[RECEIPT],
     )
     .await;
-    let client = PolicyClient::new(&origin, &origin).unwrap();
+    let client = PolicyClient::new(&origin, &origin)
+        .unwrap()
+        .with_audit_token(M4_TOKEN)
+        .unwrap();
     let (digest, raw) = fixture_manifest();
     let id = Uuid::parse_str(ID).unwrap();
     let bound = BoundManifest::from_provisioned(id, &digest, &raw).unwrap();
@@ -141,6 +153,7 @@ async fn sends_exact_evaluation_and_returns_reservation() {
     let call = calls.recv().await.unwrap();
     assert_eq!(call.method, hyper::Method::POST);
     assert_eq!(call.path, "/evaluate");
+    assert_eq!(call.authorization.as_deref(), Some("Bearer loopback-test-only"));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&call.body).unwrap(),
         json!({
@@ -212,13 +225,35 @@ async fn denies_on_policy_reason_or_invalid_allow_response() {
     ];
     for (status, body, receipts, expected) in cases {
         let (origin, _) = service(status, body.into(), receipts).await;
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_audit_token(M4_TOKEN)
+            .unwrap();
         assert_eq!(
             client.evaluate(&bound, &request()).await,
             Err(expected),
             "{status} {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn rejects_evaluation_without_m4_credential_before_network() {
+    let (origin, mut calls) = service(
+        StatusCode::OK,
+        json!({"allow":true,"reason":"ALLOWED"}).to_string(),
+        &[RECEIPT],
+    )
+    .await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    let (digest, raw) = fixture_manifest();
+    let bound =
+        BoundManifest::from_provisioned(Uuid::parse_str(ID).unwrap(), &digest, &raw).unwrap();
+    assert_eq!(
+        client.evaluate(&bound, &request()).await,
+        Err(EvaluationError::Unavailable)
+    );
+    assert!(calls.try_recv().is_err());
 }
 
 #[tokio::test]

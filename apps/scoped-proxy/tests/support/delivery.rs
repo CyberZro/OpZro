@@ -242,6 +242,10 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     }
                     "policy" => {
                         assert_eq!(wire.line, "POST /evaluate HTTP/1.1");
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some(b"Bearer delivery-fixture".as_slice())
+                        );
                         state.evaluations += 1;
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());

@@ -149,6 +149,10 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     }
                     "policy" => {
                         assert_eq!(wire.line, "POST /evaluate HTTP/1.1");
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some("Bearer forwarding-fixture")
+                        );
                         state
                             .evaluations
                             .push(serde_json::from_slice(&wire.body).unwrap());

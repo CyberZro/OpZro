@@ -432,11 +432,16 @@ impl PolicyClient {
             allow: bool,
             reason: String,
         }
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(EvaluationError::Unavailable)?;
         let mut evaluate_url = self.policy.clone();
         evaluate_url.set_path("/evaluate");
         let response = self
             .http
             .post(evaluate_url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .json(&Evaluation {
                 manifest_hash: &manifest.digest,
                 request,
