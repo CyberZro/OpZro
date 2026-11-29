@@ -171,7 +171,8 @@ async fn handle(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let policy = PolicyClient::new(&env::var("ORCHESTRATOR_URL")?, &env::var("POLICY_URL")?)?
-        .with_audit_token(&env::var("M4_AUDIT_TOKEN")?)?;
+        .with_audit_token(&env::var("M4_AUDIT_TOKEN")?)?
+        .with_killswitch_token(&env::var("M4_KILLSWITCH_TOKEN")?)?;
     let redis = redis::Client::open(env::var("REDIS_URL")?)?;
     let listen: SocketAddr = env::var("SCOPED_PROXY_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())

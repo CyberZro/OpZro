@@ -87,7 +87,10 @@ impl MockM2 {
     async fn start() -> (Self, PolicyClient) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_killswitch_token("breaker-stop-token")
+            .unwrap();
         (Self(listener), client)
     }
 
@@ -105,13 +108,20 @@ impl MockM2 {
                 line,
                 format!("POST /engagements/{id}/killswitch HTTP/1.1\r\n")
             );
+            let mut authorization = None;
             loop {
                 line.clear();
                 assert!(conn.read_line(&mut line).await.unwrap() > 0);
                 if line == "\r\n" {
                     break;
                 }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = Some(value.trim().to_owned());
+                }
             }
+            assert_eq!(authorization.as_deref(), Some("Bearer breaker-stop-token"));
             conn.into_inner()
         })
         .await

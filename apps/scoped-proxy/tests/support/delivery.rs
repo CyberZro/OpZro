@@ -511,6 +511,7 @@ impl Fixture {
             .env("EVIDENCE_URL", format!("http://{}", addresses["evidence"]))
             .env("REDIS_URL", format!("redis://{}", addresses["redis"]))
             .env("M4_AUDIT_TOKEN", "delivery-fixture")
+            .env("M4_KILLSWITCH_TOKEN", "delivery-stop-fixture")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_ORIGIN_CA_FILE")
             .stdout(Stdio::piped())

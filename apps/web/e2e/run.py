@@ -56,6 +56,7 @@ class TestSession:
     report_id: str
     signer_path: Path
     audit_token: str
+    stop_token: str
     public_key: str
 
 
@@ -115,6 +116,7 @@ def start_session(stack: ExitStack, work_dir: Path) -> tuple[TestSession, Ed2551
         report_id=str(uuid4()),
         signer_path=signer_path,
         audit_token=secrets.token_urlsafe(24),
+        stop_token=secrets.token_urlsafe(24),
         public_key=key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex(),
     )
     with Redis.from_url(session.redis, socket_connect_timeout=2, socket_timeout=2) as redis:
@@ -331,6 +333,7 @@ def main() -> int:
         services = {**base, "PYTHONPATH": str(REPO / "packages/contracts-py"),
                     "DATABASE_URL": session.postgres, "REDIS_URL": session.redis,
                     "M4_AUDIT_TOKEN": session.audit_token,
+                    "OPERATOR_KILLSWITCH_TOKEN": session.stop_token,
                     "ORCHESTRATOR_OPERATOR_PUBLIC_KEYS": json.dumps({OPERATOR: session.public_key}),
                     "EVIDENCE_ROOT": str(work_dir / "evidence")}
         orchestrator = start_service(stack, session, "orchestrator", services)
@@ -367,6 +370,7 @@ def main() -> int:
         if wait_for(ready, "Vite proxy") != {"state": "INIT_SCOPING"}:
             raise RuntimeError("Configured proxy did not reach the disposable orchestrator")
         test_env = {**base, "M10_WEB_URL": web, "M10_OPERATOR": OPERATOR, "M10_SIGNER_PATH": str(session.signer_path),
+                    "M10_KILLSWITCH_TOKEN": session.stop_token,
                     "M10_LOCK_ID": session.lock_id, "M10_STOP_ID": session.stop_id,
                     "M10_REVIEW_ID": session.review_id, "M10_REPORT_ID": session.report_id,
                     "M10_SNAPSHOT_PATH": str(snapshot), "M10_PYTHON": sys.executable,

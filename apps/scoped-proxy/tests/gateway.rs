@@ -46,6 +46,7 @@ impl Gateway {
             )
             .env("REDIS_URL", format!("redis://{}", redis.address()))
             .env("M4_AUDIT_TOKEN", TEST_TOKEN)
+            .env("M4_KILLSWITCH_TOKEN", "test-only-gateway-stop-token")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(Stdio::piped())
             .kill_on_drop(true)

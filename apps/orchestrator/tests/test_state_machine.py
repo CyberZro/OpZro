@@ -562,11 +562,15 @@ def test_manual_reset_requires_signed_human_and_extends_real_stop(urls: tuple[st
         db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
     key = Ed25519PrivateKey.generate()
     app = create_app(database_url=database, redis_url=redis,
-                     trusted_public_keys={"scope-reviewer": key.public_key()})
+                     trusted_public_keys={"scope-reviewer": key.public_key()},
+                     operator_killswitch_token="test-operator-killswitch")
     with TestClient(app) as client:
         locked = transition_request(engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key)
         assert client.post(f"/engagements/{engagement}/transition", json=locked.model_dump(mode="json")).status_code == 200
-        stopped = client.post(f"/engagements/{engagement}/killswitch")
+        stopped = client.post(
+            f"/engagements/{engagement}/killswitch",
+            headers={"Authorization": "Bearer test-operator-killswitch"},
+        )
         assert stopped.status_code == 200, stopped.text
         with psycopg.connect(database) as reader:
             prior, stop = read_ledger(reader, engagement, 0)

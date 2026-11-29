@@ -361,6 +361,7 @@ def main() -> int:
             serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     operator = "ms1-test-operator"
     audit_token = secrets.token_urlsafe(32)
+    stop_token = secrets.token_urlsafe(32)
     processes = Processes(run)
     result: dict[str, object] = {"engagement_id": engagement, "run_dir": str(run),
         "fixture": profile["fixture_urn"], "fixture_sha256": hashlib.sha256(profile_raw).hexdigest(),
@@ -441,6 +442,7 @@ def main() -> int:
                 POLICY_MANIFEST_DIR=str(manifests), EVIDENCE_ROOT=str(run / "evidence"),
                 SCOPED_PROXY_WORKSPACE_DIR=str(workspace.parent),
                 SCOPED_PROXY_LISTEN=f"127.0.0.1:{proxy_port}", M4_AUDIT_TOKEN=audit_token,
+                M4_KILLSWITCH_TOKEN=stop_token,
                 SCOPED_PROXY_OUTBOX_DIR=str(run / "proxy-outbox"),
                 SCOPED_PROXY_OUTBOX_MAX_RECORDS=str(args.outbox_max_records),
                 SCOPED_PROXY_OUTBOX_MAX_BYTES=str(args.outbox_max_bytes),

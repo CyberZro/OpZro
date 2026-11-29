@@ -1,5 +1,21 @@
 # Orchestrator API
 
+## Emergency-stop authentication
+
+`POST /engagements/{id}/killswitch` and halt events submitted through
+`POST /engagements/{id}/transition` require exactly one bearer credential.
+Provision `M4_KILLSWITCH_TOKEN` to the scoped proxy and orchestrator for breaker
+delivery. Provision a distinct `OPERATOR_KILLSWITCH_TOKEN` to the authenticated
+operator ingress; the ingress must remove any client-supplied authorization
+value before injecting that credential. Either credential grants only emergency
+stop authority. Missing, duplicate, wrong, or unconfigured credentials return
+401 before the engagement row or immutable ledger is touched.
+
+Authentication does not change stop semantics: every authenticated state may
+still halt, repeated requests remain idempotent, and Redis publication still
+occurs after the database commit. Keep both credentials out of browser assets
+and rotate them independently from `M4_AUDIT_TOKEN`.
+
 ## Engagement drafts and listings
 
 `POST /engagements` accepts a complete `RoeManifest`, including its

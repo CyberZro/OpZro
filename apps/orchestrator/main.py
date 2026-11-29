@@ -82,19 +82,40 @@ def create_app(
     *, database_url: str | None = None, redis_url: str | None = None,
     trusted_public_keys: Mapping[str, Ed25519PublicKey] | None = None,
     m4_audit_token: str | None = None, audit_outbox_path: str | None = None,
+    m4_killswitch_token: str | None = None, operator_killswitch_token: str | None = None,
 ) -> FastAPI:
     keys = dict(trusted_public_keys) if trusted_public_keys is not None else load_operator_public_keys()
     audit_token = m4_audit_token if m4_audit_token is not None else os.getenv("M4_AUDIT_TOKEN")
+    stop_tokens = tuple(
+        token.encode()
+        for token in (
+            m4_killswitch_token if m4_killswitch_token is not None else os.getenv("M4_KILLSWITCH_TOKEN"),
+            (operator_killswitch_token if operator_killswitch_token is not None
+             else os.getenv("OPERATOR_KILLSWITCH_TOKEN")),
+        )
+        if token
+    )
     outbox_path = audit_outbox_path or os.getenv("ORCHESTRATOR_AUDIT_OUTBOX")
+    bearer_scheme = HTTPBearer(auto_error=False)
 
     async def authenticate_m4(
         request: Request,
-        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))],
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     ) -> None:
         if (
             not audit_token or bearer is None or len(request.headers.getlist("authorization")) != 1
             or not secrets.compare_digest(bearer.credentials.encode(), audit_token.encode())
         ):
+            raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+
+    def authenticate_killswitch(
+        request: Request,
+        bearer: HTTPAuthorizationCredentials | None,
+    ) -> None:
+        matches = () if bearer is None else tuple(
+            secrets.compare_digest(bearer.credentials.encode(), token) for token in stop_tokens
+        )
+        if len(request.headers.getlist("authorization")) != 1 or not any(matches):
             raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
     @asynccontextmanager
@@ -258,8 +279,11 @@ def create_app(
             return local
         raise HTTPException(404, "Unknown audit event")
 
-    @app.post("/engagements/{id}/killswitch")
-    def killswitch(id: UUID, resources: Resources) -> StopResponse:
+    def stop_engagement(
+        id: UUID, resources: Services, request: Request,
+        bearer: HTTPAuthorizationCredentials | None,
+    ) -> StopResponse:
+        authenticate_killswitch(request, bearer)
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
         # Publish after commit. A retry publishes again without duplicating the journal row.
@@ -272,8 +296,19 @@ def create_app(
         return StopResponse(ledger_hash=digest, notification_published=True)
 
     @app.post(
+        "/engagements/{id}/killswitch",
+        responses={401: {"description": "Invalid emergency-stop credential"}},
+    )
+    def killswitch(
+        id: UUID, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> StopResponse:
+        return stop_engagement(id, resources, request, bearer)
+
+    @app.post(
         "/engagements/{id}/transition",
         responses={
+            401: {"description": "A halt event requires an emergency-stop credential."},
             403: {
                 "model": TransitionError,
                 "description": "A required human signature is missing or invalid, or an optional signature is invalid.",
@@ -283,7 +318,10 @@ def create_app(
             422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing plan binding."},
         },
     )
-    def transition(id: UUID, event: TransitionEvent, resources: Resources) -> ReviewResponse | StopResponse:
+    def transition(
+        id: UUID, event: TransitionEvent, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
         Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
@@ -296,7 +334,7 @@ def create_app(
         """
         if event.to_state == EngagementState.HALTED_KILLSWITCH:
             require_engagement_id(id, event)
-            return killswitch(id, resources)
+            return stop_engagement(id, resources, request, bearer)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)
         return ReviewResponse(next_state=event.to_state, ledger_hash=digest)

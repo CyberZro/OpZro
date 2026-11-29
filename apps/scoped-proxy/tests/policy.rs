@@ -61,6 +61,7 @@ async fn records_policy_denial_for_the_bound_engagement() {
 struct Received {
     method: hyper::Method,
     path: String,
+    authorization: Option<String>,
     body: Bytes,
 }
 
@@ -89,6 +90,8 @@ async fn service(
                 let call = Received {
                     method: parts.method,
                     path: parts.uri.to_string(),
+                    authorization: parts.headers.get(hyper::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()).map(str::to_owned),
                     body: body.collect().await.unwrap().to_bytes(),
                 };
                 let _ = tx.send(call).await;
@@ -274,11 +277,15 @@ async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
 
 #[tokio::test]
 async fn stop_requires_publication_acknowledgement() {
+    let token = "stop-only-test-token";
     for published in [false, true] {
         let (origin, mut calls) = service(StatusCode::OK, json!({
             "next_state":"HALTED_KILLSWITCH","status":"halted","ledger_hash":null,"notification_published":published
         }).to_string(), &[]).await;
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_killswitch_token(token)
+            .unwrap();
         assert_eq!(
             client.halt(Uuid::parse_str(ID).unwrap()).await.is_ok(),
             published
@@ -286,6 +293,17 @@ async fn stop_requires_publication_acknowledgement() {
         let call = calls.recv().await.unwrap();
         assert_eq!(call.method, hyper::Method::POST);
         assert_eq!(call.path, format!("/engagements/{ID}/killswitch"));
+        assert_eq!(call.authorization.as_deref(), Some("Bearer stop-only-test-token"));
         assert!(call.body.is_empty());
     }
+}
+
+#[tokio::test]
+async fn stop_fails_closed_without_a_credential() {
+    let (origin, _) = service(StatusCode::OK, "{}".into(), &[]).await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    assert_eq!(
+        client.halt(Uuid::parse_str(ID).unwrap()).await,
+        Err(StateError::Unavailable)
+    );
 }
