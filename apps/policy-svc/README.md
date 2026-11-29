@@ -1,7 +1,10 @@
 # Policy admission and settlement
 
 Admission still reads and SHA-256 verifies the active manifest file on every
-request, then checks fresh Redis state/time and M2 state. Admission obtains
+request, then checks fresh Redis state/time and M2 authority. The authenticated
+authority response must report `CONTROLLED_VALIDATION` and the same manifest
+digest selected by the request; missing or mismatched bindings deny before a
+reservation. Admission obtains
 the bucket, receipt count and Redis `TIME` in one atomic Lua snapshot, saving
 one Redis round trip compared with separate snapshot and clock commands.
 Bucket arithmetic stays in Python, and each CAS retry takes a new snapshot.
@@ -12,7 +15,7 @@ after a cache hit. The bounded
 manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
-snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
+snapshot and clock, then starts a new M2 authority GET while evaluating OPA. Both
 results must allow before the reservation CAS. State denial or failure takes
 precedence over the policy result, as before. An OPA query may therefore run
 during an eventual M2 denial;

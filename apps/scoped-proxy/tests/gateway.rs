@@ -3,10 +3,11 @@ mod mock_audit;
 #[path = "support/redis.rs"]
 mod mock_redis;
 
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{fs, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
 
 use mock_redis::{MockRedis, Subscription};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -26,6 +27,15 @@ struct Gateway {
     policy: TcpListener,
     target: TcpListener,
     redis: Subscription,
+    root: PathBuf,
+    manifest_hash: String,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self._process.start_kill();
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 impl Gateway {
@@ -34,8 +44,20 @@ impl Gateway {
         let orchestrator = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let policy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = std::env::temp_dir().join(format!("redops-gateway-{}", Uuid::new_v4()));
+        let workspace = root.join(ID);
+        fs::create_dir_all(&workspace).unwrap();
+        let manifest = json!({
+            "engagement_id":ID,
+            "traffic_constraints":{"circuit_breaker_5xx_threshold":5},
+        })
+        .to_string();
+        let manifest_hash = format!("{:x}", Sha256::digest(manifest.as_bytes()));
+        fs::write(workspace.join("manifest.json"), manifest).unwrap();
+        fs::write(workspace.join("manifest.sha256"), &manifest_hash).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_scoped-proxy"))
             .env("SCOPED_PROXY_LISTEN", "127.0.0.1:0")
+            .env("SCOPED_PROXY_WORKSPACE_DIR", &root)
             .env(
                 "ORCHESTRATOR_URL",
                 format!("http://{}", orchestrator.local_addr().unwrap()),
@@ -66,6 +88,8 @@ impl Gateway {
             policy,
             target,
             redis: subscription,
+            root,
+            manifest_hash,
         };
         // A missing ID distinguishes an acknowledged subscription from setup.
         timeout(SETUP, async {
@@ -105,14 +129,22 @@ impl Gateway {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line, format!("GET /engagements/{ID}/state HTTP/1.1\r\n"));
+        assert_eq!(
+            line,
+            format!("GET /engagements/{ID}/authority HTTP/1.1\r\n")
+        );
+        let mut authenticated = false;
         loop {
             line.clear();
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
             if line == "\r\n" {
                 break;
             }
+            if line.eq_ignore_ascii_case(&format!("Authorization: Bearer {TEST_TOKEN}\r\n")) {
+                authenticated = true;
+            }
         }
+        assert!(authenticated);
         reader.into_inner()
     }
 
@@ -162,7 +194,10 @@ async fn enforces_state_at_the_listener_before_any_reservation_or_target_connect
         ] {
             let caller = gateway.request(connect, &[ID]).await;
             let mut upstream = gateway.state_call().await;
-            let body = json!({"state":state}).to_string();
+            let body = json!({
+                "state":state, "roe_manifest_hash":&gateway.manifest_hash,
+            })
+            .to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -222,13 +257,17 @@ async fn redis_stop_preempts_a_slow_audit_append() {
         let mut gateway = Gateway::start().await;
         let caller = gateway.request(true, &[ID]).await;
         let mut state = gateway.state_call().await;
-        let body = br#"{"state":"CONTROLLED_VALIDATION"}"#;
+        let body = json!({
+            "state":"CONTROLLED_VALIDATION",
+            "roe_manifest_hash":&gateway.manifest_hash,
+        })
+        .to_string();
         let head = format!(
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         state.write_all(head.as_bytes()).await.unwrap();
-        state.write_all(body).await.unwrap();
+        state.write_all(body.as_bytes()).await.unwrap();
         let (mut pending, _) = gateway.orchestrator.accept().await.unwrap();
         let mut first = String::new();
         BufReader::new(&mut pending)

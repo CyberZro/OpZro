@@ -79,6 +79,10 @@ impl BoundManifest {
         self.engagement_id
     }
 
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub fn breaker_threshold(&self) -> NonZeroU64 {
         self.breaker_threshold
     }
@@ -331,12 +335,17 @@ impl PolicyClient {
         Ok(committed)
     }
 
-    /// This checks invariant 3 only. M3 separately enforces active validation.
-    pub async fn check_state(&self, id: Uuid) -> Result<(), StateError> {
+    /// Check invariant 3 and bind every post-lock admission to M2's active RoE.
+    pub async fn check_state(
+        &self,
+        id: Uuid,
+        expected_manifest_hash: Option<&str>,
+    ) -> Result<(), StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StateResponse {
             state: String,
+            roe_manifest_hash: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -344,10 +353,15 @@ impl PolicyClient {
             reason: String,
         }
         let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/state"));
+        url.set_path(&format!("/engagements/{id}/authority"));
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
         let response = self
             .http
             .get(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
@@ -375,7 +389,20 @@ impl PolicyClient {
             | "CONTROLLED_VALIDATION"
             | "EVIDENCE_VERIFICATION"
             | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION" => Ok(()),
+            | "RETEST_VERIFICATION"
+                if expected_manifest_hash.is_some()
+                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
+            {
+                Ok(())
+            }
+            "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
+            | "CONTROLLED_VALIDATION"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION" => Err(StateError::Unavailable),
             _ => Err(StateError::Unavailable),
         }
     }

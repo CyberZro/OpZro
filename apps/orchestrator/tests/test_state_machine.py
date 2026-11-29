@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from ledger import GENESIS_HASH, get_state, hash_record, read_ledger, record_review_transition
 from main import create_app
+from roe_helpers import seed_manifest
 
 
 @pytest.fixture(scope="module")
@@ -48,11 +49,12 @@ def transition_request(
     engagement: UUID, source: EngagementState, destination: EngagementState,
     key: Ed25519PrivateKey | None = None, actor_type: ActorType = ActorType.HUMAN_OPERATOR,
     *, plan_id: UUID | None = None, plan_hash: str | None = None,
+    roe_hash: str | None = None,
 ) -> TransitionEvent:
     event = TransitionEvent(
         event_id=str(uuid4()), engagement_id=str(engagement), from_state=source, to_state=destination,
         actor_type=actor_type, actor_id="scope-reviewer", occurred_at=datetime.now(timezone.utc),
-        approved_plan_id=plan_id, approved_plan_hash=plan_hash,
+        approved_plan_id=plan_id, approved_plan_hash=plan_hash, roe_manifest_hash=roe_hash,
     )
     if key is None:
         return event
@@ -249,6 +251,7 @@ def test_all_running_nonstop_handoffs(
     events: list[TransitionEvent] = []
     with psycopg.connect(database) as connection:
         connection.execute("INSERT INTO engagements (id, current_state) VALUES (%s, %s)", (engagement, source))
+        roe_hash = seed_manifest(connection, engagement) if destination == EngagementState.ROE_LOCKED else None
         plan_id, plan_hash = (
             seed_plan(connection, engagement) if destination == EngagementState.CONTROLLED_VALIDATION
             else (None, None)
@@ -259,6 +262,7 @@ def test_all_running_nonstop_handoffs(
                 EngagementState.ROE_LOCKED, EngagementState.CONTROLLED_VALIDATION,
                 EngagementState.COMPLETED_ARCHIVED,
             } else None, plan_id=plan_id, plan_hash=plan_hash,
+            roe_hash=roe_hash,
         )
         if source == EngagementState.EVIDENCE_VERIFICATION:
             history = event.model_copy(update={
@@ -366,6 +370,54 @@ def test_human_gate_is_denied_without_writes(
             assert_journal(client, database, engagement, source, [])
 
 
+def test_roe_lock_binds_manifest_and_authority_response(urls: tuple[str, str]) -> None:
+    database, redis = urls
+    engagement = uuid4()
+    with psycopg.connect(database) as db:
+        db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        roe_hash = seed_manifest(db, engagement)
+    key = Ed25519PrivateKey.generate()
+
+    def lock(digest: str | None) -> TransitionEvent:
+        return transition_request(
+            engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key,
+            roe_hash=digest,
+        )
+
+    app = create_app(
+        database_url=database, redis_url=redis,
+        trusted_public_keys={"scope-reviewer": key.public_key()},
+        m4_audit_token="test-m4",
+    )
+    path = f"/engagements/{engagement}"
+    headers = {"Authorization": "Bearer test-m4"}
+    with TestClient(app) as client:
+        assert client.get(f"{path}/authority").status_code == 401
+        assert client.get(f"{path}/authority", headers=headers).json() == {
+            "state": "INIT_SCOPING", "roe_manifest_hash": None,
+        }
+        for event, status, reason in (
+            (lock(None), 422, "ROE_BINDING_REQUIRED"),
+            (lock("0" * 64), 409, "ROE_MANIFEST_HASH_MISMATCH"),
+        ):
+            denied = client.post(f"{path}/transition", json=event.model_dump(mode="json"))
+            assert denied.status_code == status and denied.json() == {"reason": reason}
+            assert_journal(client, database, engagement, EngagementState.INIT_SCOPING, [])
+        event = lock(roe_hash)
+        applied = client.post(f"{path}/transition", json=event.model_dump(mode="json"))
+        assert applied.status_code == 200, applied.text
+        assert client.get(f"{path}/authority", headers=headers).json() == {
+            "state": "ROE_LOCKED", "roe_manifest_hash": roe_hash,
+        }
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            "SELECT current_state, active_roe_manifest_hash FROM engagements WHERE id = %s",
+            (engagement,),
+        ).fetchone() == (EngagementState.ROE_LOCKED, roe_hash)
+        record, = read_ledger(db, engagement, 0)
+        assert record.event == event
+
+
 def test_plan_gate_rejections_preserve_state_and_ledger(urls: tuple[str, str]) -> None:
     database, redis = urls
     engagement, other = uuid4(), uuid4()
@@ -467,6 +519,7 @@ def test_full_signed_assessment_progression(urls: tuple[str, str], states: list[
     engagement = uuid4()
     with psycopg.connect(database) as db:
         db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        roe_hash = seed_manifest(db, engagement)
         plan_id, expected_plan_hash = seed_plan(db, engagement)
     key = Ed25519PrivateKey.generate()
     app = create_app(database_url=database, redis_url=redis,
@@ -492,7 +545,8 @@ def test_full_signed_assessment_progression(urls: tuple[str, str], states: list[
                 assert_journal(client, database, engagement, source, events, key)
             event = transition_request(engagement, source, destination, key,
                                        plan_id=plan_id if needs_plan else None,
-                                       plan_hash=plan_hash if needs_plan else None)
+                                       plan_hash=plan_hash if needs_plan else None,
+                                       roe_hash=roe_hash if destination == EngagementState.ROE_LOCKED else None)
             response = client.post(path, json=event.model_dump(mode="json"))
             assert response.status_code == 200, response.text
             if needs_plan:
@@ -560,11 +614,15 @@ def test_manual_reset_requires_signed_human_and_extends_real_stop(urls: tuple[st
     engagement = uuid4()
     with psycopg.connect(database) as db:
         db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        roe_hash = seed_manifest(db, engagement)
     key = Ed25519PrivateKey.generate()
     app = create_app(database_url=database, redis_url=redis,
                      trusted_public_keys={"scope-reviewer": key.public_key()})
     with TestClient(app) as client:
-        locked = transition_request(engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key)
+        locked = transition_request(
+            engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key,
+            roe_hash=roe_hash,
+        )
         assert client.post(f"/engagements/{engagement}/transition", json=locked.model_dump(mode="json")).status_code == 200
         stopped = client.post(f"/engagements/{engagement}/killswitch")
         assert stopped.status_code == 200, stopped.text
@@ -579,7 +637,10 @@ def test_manual_reset_requires_signed_human_and_extends_real_stop(urls: tuple[st
         assert stop.prev_record_hash == prior.record_hash
         events = [locked, stop.event]
         before = assert_journal(client, database, engagement, EngagementState.HALTED_KILLSWITCH, events, key)
-        reset = transition_request(engagement, EngagementState.HALTED_KILLSWITCH, EngagementState.ROE_LOCKED, key)
+        reset = transition_request(
+            engagement, EngagementState.HALTED_KILLSWITCH, EngagementState.ROE_LOCKED, key,
+            roe_hash=roe_hash,
+        )
         for invalid in (
             reset.model_copy(update={"hitl_signature": None}),
             reset.model_copy(update={"event_id": str(uuid4())}),
@@ -603,9 +664,13 @@ def test_new_transition_rolls_back_when_journal_insert_fails(urls: tuple[str, st
     database, _ = urls
     engagement = uuid4()
     key = Ed25519PrivateKey.generate()
-    event = transition_request(engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key)
     with psycopg.connect(database, autocommit=True) as db:
         db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        roe_hash = seed_manifest(db, engagement)
+        event = transition_request(
+            engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key,
+            roe_hash=roe_hash,
+        )
         # Session-local failure injection leaves the shared append-only table intact.
         db.execute(
             """CREATE TEMP TABLE immutable_audit_log (

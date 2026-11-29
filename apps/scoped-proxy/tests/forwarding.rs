@@ -107,6 +107,7 @@ struct Observed {
     evidence_status: Option<u16>,
     audit_status: Option<u16>,
     stop_sender: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
+    manifest_hash: String,
     stall_origin: bool,
     origin_closed: bool,
 }
@@ -123,12 +124,21 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
-                    "state" if wire.line.contains("/state ") => (
-                        200,
-                        json!({"state":"CONTROLLED_VALIDATION"})
+                    "state" if wire.line.contains("/authority ") => {
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some("Bearer forwarding-fixture")
+                        );
+                        (
+                            200,
+                            json!({
+                                "state":"CONTROLLED_VALIDATION",
+                                "roe_manifest_hash":state.manifest_hash.clone(),
+                            })
                             .to_string()
                             .into_bytes(),
-                    ),
+                        )
+                    }
                     "state" => {
                         assert!(wire.line.contains("/audit-events "));
                         assert_eq!(
@@ -330,6 +340,7 @@ impl Fixture {
             format!("{:x}", Sha256::digest(manifest.as_bytes())),
         )
         .unwrap();
+        seen.lock().unwrap().manifest_hash = format!("{:x}", Sha256::digest(manifest.as_bytes()));
         let (inspection_ca, inspection_key) = ca();
         fs::write(directory.join("ca.pem"), inspection_ca.pem()).unwrap();
         fs::write(directory.join("ca-key.pem"), inspection_key.serialize_pem()).unwrap();

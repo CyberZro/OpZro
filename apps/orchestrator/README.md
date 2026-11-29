@@ -13,7 +13,16 @@ has already moved the engagement out of scoping, replacement returns 409
 The manifest digest is lowercase SHA-256 of the UTF-8 bytes of
 `RoeManifest.model_dump_json()`, the serialization used by the existing manifest
 registry. Draft persistence, registry provisioning, and the signed transition
-to `ROE_LOCKED` are separate operations.
+to `ROE_LOCKED` are separate operations. The lock event must set
+`roe_manifest_hash` to that returned digest before signing. M2 recomputes the
+stored draft under the engagement row lock and atomically persists the matching
+digest as the active authority; missing and stale bindings are rejected without
+changing state or appending a ledger row.
+
+M3 and M4 authenticate `GET /engagements/{id}/authority` with the configured
+`M4_AUDIT_TOKEN`. The response carries both state and `roe_manifest_hash`.
+The existing unauthenticated `/state` response remains available for
+operator-facing state display, but it is not an admission authority.
 
 `GET /engagements/{id}/tasks`, `/findings`, and `/plans` return arrays of
 `WorkflowTask`, `Finding`, and `ValidationPlan` for the engagement, ordered by
