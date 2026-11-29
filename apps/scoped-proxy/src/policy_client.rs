@@ -164,7 +164,7 @@ impl PolicyClient {
     }
 
     /// A matching 202 proves M2's durable outbox accepted this exact immutable
-    /// event. Existing opaque rejection callers keep synchronous ledger proof.
+    /// event for idempotent background delivery to the ledger.
     pub async fn audit_event_durable(
         &self,
         engagement_id: Uuid,

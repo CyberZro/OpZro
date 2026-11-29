@@ -73,6 +73,16 @@ M7 delivery and M2's authenticated, idempotent asynchronous audit acceptance run
 in the background, with stable event IDs and artifact digests across retries.
 Promotion still waits for actual evidence and ledger linkage.
 
+Opaque CONNECT rejections always require this durable mode. Pre-200 denials are
+fsynced before the 403 response, and post-200 classification reserves capacity
+before acknowledgement and fsyncs the diagnostic, reason, bounded prefix,
+artifact, and digest before closing. M7 and M2 acknowledgements are retained
+independently so either outage replays only its unfinished delivery. Without a
+healthy outbox, CONNECT fails closed with `OUTBOX_UNAVAILABLE`. When ordinary
+requests use synchronous compatibility mode, configure the same implementation
+for CONNECT with `SCOPED_PROXY_REJECTION_OUTBOX_DIR`; the primary
+`SCOPED_PROXY_OUTBOX_DIR` is reused when present.
+
 Startup validates existing records and replays delivery without repeating any
 target request. An unfinished intent becomes incomplete evidence; its reservation
 is retained and the engagement stays blocked for operator reconciliation.
@@ -120,8 +130,9 @@ handoffs rather than relying on volatile delivery bookkeeping.
 
 Enable `ORCHESTRATOR_AUDIT_OUTBOX` in M2 and the same trusted M4 observer credential
 in M3. Both delivery queues must use persistent storage; M2's participating
-processes share one outbox domain. Legacy synchronous mode remains available
-when the M4 outbox variable is unset.
+processes share one outbox domain. Legacy synchronous mode for ordinary proxy
+requests remains available when the M4 outbox variable is unset; CONNECT does
+not enter that compatibility path and still requires its rejection outbox.
 
 ## Verification
 

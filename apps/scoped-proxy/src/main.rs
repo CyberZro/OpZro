@@ -109,6 +109,12 @@ async fn handle(
             } else {
                 setup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64
             };
+            let Some(outbox) = transport.rejection_outbox().cloned() else {
+                return deny(StatusCode::SERVICE_UNAVAILABLE, "OUTBOX_UNAVAILABLE");
+            };
+            let Some(rejection_slot) = outbox.try_reserve(id) else {
+                return deny(StatusCode::SERVICE_UNAVAILABLE, "OUTBOX_UNAVAILABLE");
+            };
             if let Some((target, config)) = inspection {
                 let Some(session_permit) = transport.try_tls_permit() else {
                     return deny(
@@ -119,7 +125,6 @@ async fn handle(
                 let upgrade = hyper::upgrade::on(&mut req);
                 let transport = transport.with_tls_setup(setup_ns);
                 let breaker = breaker.clone();
-                let policy = policy.clone();
                 tokio::spawn(async move {
                     let _session_permit = session_permit;
                     let upgraded = tokio::select! {
@@ -130,13 +135,53 @@ async fn handle(
                     let ingress = tokio::select! {
                         biased;
                         () = breaker.wait_blocked(id) => return,
-                        result = transport.measure_tls_setup(tls::classify_ingress(TokioIo::new(upgraded), id, Uuid::new_v4(), Duration::from_millis(250), transport.evidence().expect("configured evidence"), &policy)) => result,
+                        result = transport.measure_tls_setup(tls::classify_ingress(
+                            TokioIo::new(upgraded),
+                            id,
+                            Uuid::new_v4(),
+                            Duration::from_millis(250),
+                            move |record| async move {
+                                outbox
+                                    .enqueue_tunnel_rejection(
+                                        record.engagement_id,
+                                        record.diagnostic_id,
+                                        delivery::RejectionPhase::After200,
+                                        record.reason.as_str(),
+                                        record.prefix_hex,
+                                        rejection_slot,
+                                    )
+                                    .await
+                                    .is_ok()
+                            },
+                        )) => result,
                     };
-                    if let tls::Ingress::Candidate { prefix, client } = ingress {
-                        tokio::select! {
-                            biased;
-                            () = breaker.wait_blocked(id) => (),
-                            _ = inspection::serve(client, prefix, config, id, target, transport) => (),
+                    match ingress {
+                        tls::Ingress::Candidate { prefix, client } => {
+                            tokio::select! {
+                                biased;
+                                () = breaker.wait_blocked(id) => (),
+                                _ = inspection::serve(client, prefix, config, id, target, transport) => (),
+                            }
+                        }
+                        tls::Ingress::Rejected(rejection) => {
+                            if !rejection.durable {
+                                eprintln!(
+                                    "Tunnel rejection {} could not be retained in the outbox",
+                                    rejection.record.diagnostic_id
+                                );
+                            }
+                            if let Some(error) = rejection.read_error {
+                                eprintln!(
+                                    "Tunnel rejection {} followed an ingress read error: {error}",
+                                    rejection.record.diagnostic_id
+                                );
+                            }
+                            if let Err(error) = rejection.close_result {
+                                eprintln!(
+                                    "Tunnel rejection {} close failed: {error}",
+                                    rejection.record.diagnostic_id
+                                );
+                            }
                         }
                     }
                 });
@@ -147,21 +192,20 @@ async fn handle(
             }
             let reason = tls::RejectionReason::OpaqueTunnelNotAllowed;
             let event_id = Uuid::new_v4();
-            let payload =
-                serde_json::json!({"reason":reason, "phase":"before_200", "prefix_hex":""});
-            let policy = policy.clone();
-            let append = tokio::spawn(async move {
-                if let Err(error) = policy
-                    .audit_event(id, event_id, "TUNNEL_REJECTED", payload)
-                    .await
-                {
-                    eprintln!("Tunnel rejection {event_id} audit append unconfirmed: {error:?}");
-                }
-            });
             tokio::select! {
                 biased;
                 () = breaker.wait_blocked(id) => stop_response(breaker),
-                _ = append => deny(StatusCode::FORBIDDEN, reason),
+                result = outbox.enqueue_tunnel_rejection(
+                    id,
+                    event_id,
+                    delivery::RejectionPhase::Before200,
+                    reason.as_str(),
+                    String::new(),
+                    rejection_slot,
+                ) => match result {
+                    Ok(()) => deny(StatusCode::FORBIDDEN, reason),
+                    Err(_) => deny(StatusCode::SERVICE_UNAVAILABLE, "OUTBOX_UNAVAILABLE"),
+                },
             }
         }
         Ok(()) => transport.forward_traced(req, id, None, timing).await,

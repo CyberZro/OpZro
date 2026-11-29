@@ -397,6 +397,10 @@ impl Fixture {
         let mut child = Command::new(env!("CARGO_BIN_EXE_scoped-proxy"))
             .env("SCOPED_PROXY_LISTEN", "127.0.0.1:0")
             .env("SCOPED_PROXY_WORKSPACE_DIR", &root)
+            .env(
+                "SCOPED_PROXY_REJECTION_OUTBOX_DIR",
+                root.join(".rejection-outbox"),
+            )
             .env("ORCHESTRATOR_URL", format!("http://{}", addresses["state"]))
             .env("POLICY_URL", format!("http://{}", addresses["policy"]))
             .env("EVIDENCE_URL", format!("http://{}", addresses["evidence"]))
@@ -404,6 +408,7 @@ impl Fixture {
             .env("M4_AUDIT_TOKEN", "forwarding-fixture")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_ORIGIN_CA_FILE")
+            .env_remove("SCOPED_PROXY_OUTBOX_DIR")
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
