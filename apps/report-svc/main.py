@@ -271,6 +271,8 @@ def report_chains(
             finding = findings.get(hop.finding_id)
             if finding is None:
                 raise HTTPException(409, f"{context}: finding is missing from the engagement's reviewed findings")
+            if finding.status != FindingStatus.CONFIRMED.value:
+                raise HTTPException(409, f"{context}: finding disposition must be CONFIRMED")
             notes = review.findings.get(hop.finding_id, ReviewedFinding())
             links = finding.evidence_links
             if notes.evidence_sha256s is not None:
@@ -376,6 +378,11 @@ def create_app(
                     raise HTTPException(409, f"{context}: cannot resolve M7 evidence links ({exc.detail})") from None
                 rows[finding.id] = report_finding(finding, review.findings.get(finding.id, ReviewedFinding()), links)
             chains = report_chains(paths, rows, review, evidence, graph, client)
+            # Revalidate the authoritative snapshot immediately before document generation.
+            # The post-render check below also covers dispositions changed while rendering.
+            latest = get_rows(client, findings_url, Finding, engagement_lookup=True)
+            if latest != findings:
+                raise HTTPException(409, "Findings changed during rendering. Review and retry.")
             data = ReportData(
                 engagement_id=str(owner), manifest_hash=manifest_hash, roe_signature_hash=signature_hash,
                 manifest_json=canonical(manifest.model_dump(mode="json")).decode(),
