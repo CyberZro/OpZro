@@ -120,7 +120,7 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
 
     @app.post("/link")
     def link(body: Link, resources: Resources) -> Artifact:
-        """Link an artifact to a ledger record and a finding in that record's engagement."""
+        """Accept an artifact binding authorized by an acknowledged evidence-link ledger event."""
         resources.links.link(body.finding_id, body.sha256, body.record_hash, body.engagement_id)
         return artifact(body.sha256)
 

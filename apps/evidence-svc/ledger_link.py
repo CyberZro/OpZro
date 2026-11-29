@@ -13,8 +13,13 @@ import psycopg
 from store import ArtifactStore
 
 
+LINK_EVENT_TYPE = "FINDING_EVIDENCE_LINKED"
+EVIDENCE_PURPOSE = "finding_evidence"
+CAPTURE_EVENT_TYPES = frozenset({"PROXY_REQUEST_COMPLETED", "PROXY_REQUEST_INCOMPLETE"})
+
+
 class MissingEvidence(LookupError):
-    """The three references do not identify an intact, same-engagement link."""
+    """The references do not identify an intact, ledger-authorized evidence link."""
 
 
 class AmbiguousFinding(LookupError):
@@ -61,6 +66,84 @@ class LinkIndex:
                 raise PermissionError("Unsafe evidence metadata file")
         return sqlite3.connect(self._index)
 
+    @staticmethod
+    def _capture_id(
+        event: object, owner: UUID, finding_id: str, sha256: str,
+    ) -> str | None:
+        if not isinstance(event, dict) or (
+            event.get("engagement_id") != str(owner)
+            or event.get("actor_kind") != "SYSTEM"
+            or event.get("actor_id") != "scoped-proxy"
+            or event.get("event_type") != LINK_EVENT_TYPE
+        ):
+            return None
+        payload = event.get("payload")
+        if not isinstance(payload, dict) or (
+            payload.get("engagement_id") != str(owner)
+            or payload.get("finding_id") != finding_id
+            or payload.get("evidence_sha256") != sha256
+            or payload.get("evidence_purpose") != EVIDENCE_PURPOSE
+            or payload.get("evidence_acknowledged") is not True
+        ):
+            return None
+        capture_id = payload.get("capture_event_id")
+        if not isinstance(capture_id, str):
+            return None
+        try:
+            parsed = UUID(capture_id)
+        except ValueError:
+            return None
+        return capture_id if str(parsed) == capture_id else None
+
+    @staticmethod
+    def _is_capture(event: object, owner: UUID, capture_id: str, sha256: str) -> bool:
+        if not isinstance(event, dict) or (
+            event.get("event_id") != capture_id
+            or event.get("engagement_id") != str(owner)
+            or event.get("actor_kind") != "SYSTEM"
+            or event.get("actor_id") != "scoped-proxy"
+            or event.get("event_type") not in CAPTURE_EVENT_TYPES
+        ):
+            return False
+        payload = event.get("payload")
+        return isinstance(payload, dict) and (
+            payload.get("evidence_sha256") == sha256
+            and payload.get("evidence_acknowledged") is True
+        )
+
+    def _ledger_owner(
+        self, conn: psycopg.Connection[tuple[object, ...]], finding_id: str, sha256: str,
+        record_hash: str, engagement_id: UUID | None,
+    ) -> UUID | None:
+        rows = conn.execute(
+            """SELECT l.seq_id, l.engagement_id, l.payload, EXISTS (
+                       SELECT 1 FROM findings f
+                       WHERE f.engagement_id = l.engagement_id AND f.id = %s
+                   )
+               FROM immutable_audit_log l
+               WHERE l.record_hash = %s AND (%s::uuid IS NULL OR l.engagement_id = %s)
+               LIMIT 2""",
+            (finding_id, record_hash, engagement_id, engagement_id),
+        ).fetchall()
+        if len(rows) != 1 or rows[0][3] is not True:
+            return None
+        sequence, owner = rows[0][0], rows[0][1]
+        if not isinstance(sequence, int) or not isinstance(owner, UUID):
+            return None
+        capture_id = self._capture_id(rows[0][2], owner, finding_id, sha256)
+        if capture_id is None:
+            return None
+        captures = conn.execute(
+            """SELECT payload FROM immutable_audit_log
+               WHERE engagement_id = %s AND payload ? 'actor_kind'
+                 AND payload->>'event_id' = %s AND seq_id < %s
+               LIMIT 2""",
+            (owner, capture_id, sequence),
+        ).fetchall()
+        if len(captures) != 1 or not self._is_capture(captures[0][0], owner, capture_id, sha256):
+            return None
+        return owner
+
     def link(
         self, finding_id: str, sha256: str, record_hash: str, engagement_id: UUID | None = None,
     ) -> None:
@@ -68,24 +151,15 @@ class LinkIndex:
             raise MissingEvidence("Invalid evidence reference")
         with psycopg.connect(self._database_url) as conn:
             conn.read_only = True
-            # record_hash is not UNIQUE in MS0. Do not guess which ledger row
-            # the caller meant, even when only one owner contains this finding.
-            rows = conn.execute(
-                """SELECT l.engagement_id, EXISTS (
-                           SELECT 1 FROM findings f WHERE f.engagement_id = l.engagement_id AND f.id = %s
-                       )
-                   FROM immutable_audit_log l
-                   WHERE l.record_hash = %s AND (%s::uuid IS NULL OR l.engagement_id = %s)
-                   LIMIT 2""",
-                (finding_id, record_hash, engagement_id, engagement_id),
-            ).fetchall()
-        if len(rows) != 1 or not rows[0][1] or not self._store.verified(sha256):
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            owner = self._ledger_owner(conn, finding_id, sha256, record_hash, engagement_id)
+        if owner is None or not self._store.verified(sha256):
             raise MissingEvidence("Finding, ledger record and artifact do not form a valid link")
         with closing(self._open_index()) as db, db:
             db.execute(
                 """INSERT INTO evidence_links (engagement_id, finding_id, sha256, record_hash)
                    VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (str(rows[0][0]), finding_id, sha256, record_hash),
+                (str(owner), finding_id, sha256, record_hash),
             )
 
     def _candidates(self, finding_id: str, engagement_id: UUID | None) -> list[str]:
@@ -110,15 +184,11 @@ class LinkIndex:
                 ).fetchall()
             if not links:
                 return []
-            hashes = list({record_hash for _, record_hash in links})
-            rows = conn.execute(
-                """SELECT record_hash FROM immutable_audit_log
-                   WHERE engagement_id = %s AND record_hash = ANY(%s::char(64)[])
-                   GROUP BY record_hash HAVING count(*) = 1""",
-                (owner, hashes),
-            ).fetchall()
-            live = {row[0] for row in rows}
-        return sorted({digest for digest, record_hash in links if record_hash in live})
+            valid = {
+                digest for digest, record_hash in links
+                if self._ledger_owner(conn, finding_id, digest, record_hash, owner) == owner
+            }
+        return sorted(valid)
 
     def artifacts(self, finding_id: str, engagement_id: UUID | None = None) -> list[str]:
         return [

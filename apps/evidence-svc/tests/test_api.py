@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import create_app
-from test_ledger_link import migrated_database, seed_ledger
+from test_ledger_link import migrated_database, seed_evidence, seed_ledger
 
 
 HAR = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "har_sample.har"
@@ -92,8 +92,9 @@ def test_link_and_verify_never_promote_finding(
     raw = HAR.read_bytes()
     reference = artifact_reference(raw)
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
+    evidence = seed_evidence(migrated_database, seed, reference["sha256"])
     link = {"finding_id": seed.finding_id, "sha256": reference["sha256"],
-            "record_hash": seed.transition_hash}
+            "record_hash": evidence.link_hash}
     for _ in range(2):
         response = client.post("/link", json=link)
         assert response.status_code == 200, response.text
@@ -117,8 +118,9 @@ def test_unknown_and_cross_engagement_references_create_no_link(
     raw = HAR.read_bytes()
     digest = artifact_reference(raw)["sha256"]
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
+    evidence = seed_evidence(migrated_database, seed, digest)
     valid = {"finding_id": seed.finding_id, "engagement_id": str(seed.engagement_id),
-             "sha256": digest, "record_hash": seed.audit_hash}
+             "sha256": digest, "record_hash": evidence.link_hash}
     for change in (
         {"finding_id": "unknown"}, {"sha256": "0" * 64}, {"record_hash": "f" * 64},
         {"record_hash": foreign.audit_hash}, {"engagement_id": str(foreign.engagement_id)},
@@ -140,8 +142,9 @@ def test_record_hash_scopes_link_and_ambiguous_finding_reads_require_scope(
     raw = HAR.read_bytes()
     reference = artifact_reference(raw)
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
+    evidence = seed_evidence(migrated_database, first, reference["sha256"])
     link = {"finding_id": first.finding_id, "sha256": reference["sha256"],
-            "record_hash": first.audit_hash}
+            "record_hash": evidence.link_hash}
     url = f"/findings/{first.finding_id}"
     assert client.get(f"{url}/evidence").status_code == 409
     assert client.post(f"{url}/verify-evidence").status_code == 409

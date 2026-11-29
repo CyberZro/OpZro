@@ -291,14 +291,25 @@ def start_service(stack: ExitStack, session: TestSession, name: str, env: dict[s
 
 
 def link_evidence(session: TestSession, orchestrator: str, evidence: str, *, engagement: str, finding: str) -> None:
-    receipt = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
-        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "EVIDENCE_FIXTURE",
-        "payload": {"synthetic": True},
-    }), headers={"Content-Type": "application/json", "Authorization": f"Bearer {session.audit_token}"})
     artifact = http(f"{evidence}/artifacts", method="PUT", data=ARTIFACT,
                     headers={"Content-Type": "application/octet-stream"})
     if artifact["sha256"] != sha256(ARTIFACT).hexdigest():
         raise RuntimeError("Synthetic artifact digest diverged")
+    audit_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {session.audit_token}"}
+    capture = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "PROXY_REQUEST_COMPLETED",
+        "payload": {"synthetic": True, "evidence_sha256": artifact["sha256"],
+                    "evidence_acknowledged": True},
+    }), headers=audit_headers)
+    capture_event = capture.get("event")
+    if not isinstance(capture_event, dict) or not isinstance(capture_event.get("event_id"), str):
+        raise RuntimeError("Synthetic capture receipt omitted its event identity")
+    receipt = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "FINDING_EVIDENCE_LINKED",
+        "payload": {"engagement_id": engagement, "finding_id": finding,
+                    "evidence_sha256": artifact["sha256"], "evidence_purpose": "finding_evidence",
+                    "capture_event_id": capture_event["event_id"], "evidence_acknowledged": True},
+    }), headers=audit_headers)
     http(f"{evidence}/link", method="POST", data=canonical({"engagement_id": engagement,
          "finding_id": finding, "sha256": artifact["sha256"], "record_hash": receipt["record_hash"]}),
          headers={"Content-Type": "application/json"})

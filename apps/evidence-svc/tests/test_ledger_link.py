@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,9 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from ledger_link import AmbiguousFinding, LinkIndex, MissingEvidence
+from ledger_link import (
+    EVIDENCE_PURPOSE, LINK_EVENT_TYPE, AmbiguousFinding, LinkIndex, MissingEvidence,
+)
 from store import ArtifactStore
 
 
@@ -47,6 +50,13 @@ class Seed:
     audit_hash: str
 
 
+@dataclass(frozen=True)
+class EvidenceSeed:
+    capture_event_id: str
+    capture_hash: str
+    link_hash: str
+
+
 def seed_ledger(database_url: str, finding_id: str = "F-1") -> Seed:
     engagement = uuid4()
     common = {"event_id": str(uuid4()), "engagement_id": str(engagement), "occurred_at": "2026-01-01T00:00:00Z"}
@@ -76,6 +86,60 @@ def seed_ledger(database_url: str, finding_id: str = "F-1") -> Seed:
             digests.append(digest)
             previous = digest
     return Seed(engagement, finding_id, *digests)
+
+
+def seed_evidence(
+    database_url: str, seed: Seed, sha256: str, *,
+    capture_event_type: str = "PROXY_REQUEST_COMPLETED",
+    link_event_type: str = LINK_EVENT_TYPE,
+    capture_payload_overrides: dict[str, object] | None = None,
+    link_payload_overrides: dict[str, object] | None = None,
+    link_before_capture: bool = False,
+) -> EvidenceSeed:
+    capture_event_id = str(uuid4())
+    common = {
+        "engagement_id": str(seed.engagement_id), "occurred_at": "2026-01-01T00:00:00Z",
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
+    }
+    capture_payload: dict[str, object] = {
+        "evidence_sha256": sha256, "evidence_acknowledged": True,
+    }
+    capture_payload.update(capture_payload_overrides or {})
+    capture = {
+        **common, "event_id": capture_event_id, "event_type": capture_event_type,
+        "payload": capture_payload,
+    }
+    link_payload: dict[str, object] = {
+        "engagement_id": str(seed.engagement_id), "finding_id": seed.finding_id,
+        "evidence_sha256": sha256, "evidence_purpose": EVIDENCE_PURPOSE,
+        "capture_event_id": capture_event_id, "evidence_acknowledged": True,
+    }
+    link_payload.update(link_payload_overrides or {})
+    link = {
+        **common, "event_id": str(uuid4()), "event_type": link_event_type,
+        "payload": link_payload,
+    }
+    digests: dict[str, str] = {}
+    with psycopg.connect(database_url) as conn:
+        tail = conn.execute(
+            "SELECT record_hash FROM immutable_audit_log WHERE engagement_id = %s ORDER BY seq_id DESC LIMIT 1",
+            (seed.engagement_id,),
+        ).fetchone()
+        assert tail is not None
+        previous = str(tail[0])
+        events = (("link", link), ("capture", capture)) if link_before_capture else (
+            ("capture", capture), ("link", link),
+        )
+        for label, event in events:
+            payload = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            digest = hashlib.sha256(bytes.fromhex(previous) + payload.encode()).hexdigest()
+            conn.execute(
+                "INSERT INTO immutable_audit_log (payload, prev_record_hash, record_hash) VALUES (%s::jsonb, %s, %s)",
+                (payload, previous, digest),
+            )
+            digests[label] = digest
+            previous = digest
+    return EvidenceSeed(capture_event_id, digests["capture"], digests["link"])
 
 
 def upload(store: ArtifactStore, data: bytes) -> str:
@@ -113,17 +177,22 @@ def test_metadata_symlinks_are_refused(tmp_path: Path, suffix: str) -> None:
     assert outside.read_bytes() == b"preserve"
 
 
-def test_retries_persist_deduplicated_links_to_both_ledger_shapes(migrated_database: str, tmp_path: Path) -> None:
+def test_retries_persist_only_typed_evidence_links(migrated_database: str, tmp_path: Path) -> None:
     seed = seed_ledger(migrated_database)
     store = ArtifactStore(tmp_path)
     index = LinkIndex(tmp_path, migrated_database, store)
     alpha, beta = upload(store, b"alpha"), upload(store, b"beta")
+    alpha_evidence = seed_evidence(migrated_database, seed, alpha)
+    beta_evidence = seed_evidence(migrated_database, seed, beta, capture_event_type="PROXY_REQUEST_INCOMPLETE")
     with ThreadPoolExecutor(4) as pool:
-        attempts = [pool.submit(index.link, seed.finding_id, alpha, seed.transition_hash) for _ in range(6)]
+        attempts = [pool.submit(index.link, seed.finding_id, alpha, alpha_evidence.link_hash) for _ in range(6)]
         for attempt in attempts:
             attempt.result()
-    index.link(seed.finding_id, alpha, seed.audit_hash, seed.engagement_id)
-    index.link(seed.finding_id, beta, seed.audit_hash)
+    index.link(seed.finding_id, alpha, alpha_evidence.link_hash, seed.engagement_id)
+    index.link(seed.finding_id, beta, beta_evidence.link_hash)
+    for unrelated in (seed.transition_hash, seed.audit_hash, alpha_evidence.capture_hash):
+        with pytest.raises(MissingEvidence):
+            index.link(seed.finding_id, alpha, unrelated)
     restarted = LinkIndex(tmp_path, migrated_database, ArtifactStore(tmp_path))
     assert restarted.artifacts(seed.finding_id) == sorted([alpha, beta])
     assert restarted.has_linked_evidence(seed.finding_id)
@@ -137,9 +206,10 @@ def test_shared_finding_id_requires_owner_on_lookup(migrated_database: str, tmp_
     store = ArtifactStore(tmp_path)
     digest = upload(store, b"left")
     index = LinkIndex(tmp_path, migrated_database, store)
-    index.link(left.finding_id, digest, left.audit_hash)
+    evidence = seed_evidence(migrated_database, left, digest)
+    index.link(left.finding_id, digest, evidence.link_hash)
     with pytest.raises(MissingEvidence):
-        index.link(left.finding_id, digest, left.audit_hash, right.engagement_id)
+        index.link(left.finding_id, digest, evidence.link_hash, right.engagement_id)
     with pytest.raises(AmbiguousFinding):
         index.artifacts(left.finding_id)
     with pytest.raises(AmbiguousFinding):
@@ -148,24 +218,41 @@ def test_shared_finding_id_requires_owner_on_lookup(migrated_database: str, tmp_
     assert not index.has_linked_evidence(right.finding_id, right.engagement_id)
 
 
+def test_reads_reject_legacy_unbound_metadata(migrated_database: str, tmp_path: Path) -> None:
+    seed = seed_ledger(migrated_database)
+    store = ArtifactStore(tmp_path)
+    digest = upload(store, b"legacy unbound evidence")
+    index = LinkIndex(tmp_path, migrated_database, store)
+    with sqlite3.connect(tmp_path / "evidence-links.sqlite3") as db:
+        db.execute(
+            "INSERT INTO evidence_links (engagement_id, finding_id, sha256, record_hash) VALUES (?, ?, ?, ?)",
+            (str(seed.engagement_id), seed.finding_id, digest, seed.transition_hash),
+        )
+    assert index.artifacts(seed.finding_id) == []
+    assert not index.has_linked_evidence(seed.finding_id)
+
+
 def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: Path) -> None:
     seed = seed_ledger(migrated_database)
     other = seed_ledger(migrated_database, "other")
     store = ArtifactStore(tmp_path)
     digest = upload(store, b"valid evidence")
     index = LinkIndex(tmp_path, migrated_database, store)
+    evidence = seed_evidence(migrated_database, seed, digest)
+    other_evidence = seed_evidence(migrated_database, other, digest)
     for name, artifact, record in [
-        (seed.finding_id, "f"*64, seed.audit_hash), (seed.finding_id, digest, "f"*64),
-        (seed.finding_id, digest, other.audit_hash), ("missing", digest, seed.audit_hash),
+        (seed.finding_id, "f"*64, evidence.link_hash), (seed.finding_id, digest, "f"*64),
+        (seed.finding_id, digest, other_evidence.link_hash), ("missing", digest, evidence.link_hash),
+        (seed.finding_id, digest, seed.transition_hash), (seed.finding_id, digest, seed.audit_hash),
     ]:
         with pytest.raises(MissingEvidence):
             index.link(name, artifact, record)
-    index.link(seed.finding_id, digest, seed.transition_hash)
+    index.link(seed.finding_id, digest, evidence.link_hash)
     blob = store.path_for(digest)
     blob.write_bytes(b"wrong content")
     assert not index.has_linked_evidence(seed.finding_id)
     with pytest.raises(MissingEvidence):
-        index.link(seed.finding_id, digest, seed.audit_hash)
+        index.link(seed.finding_id, digest, evidence.link_hash)
     blob.unlink()
     assert index.artifacts(seed.finding_id) == []
     assert upload(store, b"valid evidence") == digest
@@ -183,14 +270,55 @@ def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path:
     store = ArtifactStore(tmp_path)
     digest = upload(store, b"sample")
     index = LinkIndex(tmp_path, migrated_database, store)
-    index.link(seed.finding_id, digest, seed.audit_hash)
+    evidence = seed_evidence(migrated_database, seed, digest)
+    index.link(seed.finding_id, digest, evidence.link_hash)
     # MS0 allows duplicate hashes; inject duplicate rows only in this test schema.
     with psycopg.connect(migrated_database) as conn:
         conn.execute(
             """INSERT INTO immutable_audit_log (payload, prev_record_hash, record_hash)
                SELECT payload, prev_record_hash, record_hash FROM immutable_audit_log WHERE record_hash = %s""",
-            (seed.audit_hash,),
+            (evidence.link_hash,),
         )
     with pytest.raises(MissingEvidence):
-        index.link(seed.finding_id, digest, seed.audit_hash)
+        index.link(seed.finding_id, digest, evidence.link_hash)
     assert not index.has_linked_evidence(seed.finding_id)
+
+
+@pytest.mark.parametrize(
+    ("capture_event_type", "link_event_type", "capture_overrides", "link_overrides"),
+    [
+        ("PROXY_REQUEST_COMPLETED", "POLICY_DENIED", {}, {}),
+        ("POLICY_DENIED", LINK_EVENT_TYPE, {}, {}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {"evidence_acknowledged": False}, {}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {"evidence_sha256": "0" * 64}, {}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {}, {"evidence_acknowledged": False}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {}, {"evidence_sha256": "0" * 64}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {}, {"finding_id": "another"}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {}, {"evidence_purpose": "unscoped"}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {}, {"capture_event_id": str(uuid4())}),
+        ("PROXY_REQUEST_COMPLETED", LINK_EVENT_TYPE, {}, {"engagement_id": str(uuid4())}),
+    ],
+)
+def test_rejects_events_without_exact_evidence_binding(
+    migrated_database: str, tmp_path: Path, capture_event_type: str, link_event_type: str,
+    capture_overrides: dict[str, object], link_overrides: dict[str, object],
+) -> None:
+    seed = seed_ledger(migrated_database)
+    store = ArtifactStore(tmp_path)
+    digest = upload(store, b"bound evidence")
+    evidence = seed_evidence(
+        migrated_database, seed, digest, capture_event_type=capture_event_type,
+        link_event_type=link_event_type, capture_payload_overrides=capture_overrides,
+        link_payload_overrides=link_overrides,
+    )
+    with pytest.raises(MissingEvidence):
+        LinkIndex(tmp_path, migrated_database, store).link(seed.finding_id, digest, evidence.link_hash)
+
+
+def test_capture_must_precede_link_event(migrated_database: str, tmp_path: Path) -> None:
+    seed = seed_ledger(migrated_database)
+    store = ArtifactStore(tmp_path)
+    digest = upload(store, b"out-of-order evidence")
+    evidence = seed_evidence(migrated_database, seed, digest, link_before_capture=True)
+    with pytest.raises(MissingEvidence):
+        LinkIndex(tmp_path, migrated_database, store).link(seed.finding_id, digest, evidence.link_hash)
