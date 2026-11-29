@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +9,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from main import create_app
+from main import UploadAdmissionRejected, UploadGate, create_app
 from test_ledger_link import migrated_database, seed_ledger
 
 
@@ -65,6 +66,38 @@ def test_concurrent_duplicate_puts_publish_one_new_object(client: TestClient) ->
         statuses = sorted(workers.map(upload, range(8)))
     assert statuses == [200] * 7 + [201]
     assert client.get(reference["url"]).content == raw
+
+
+def test_declared_and_streamed_oversized_uploads_are_rejected(
+    tmp_path: Path, migrated_database: str,
+) -> None:
+    app = create_app(
+        root=tmp_path, database_url=migrated_database, max_artifact_bytes=4,
+        max_store_bytes=16, min_free_bytes=0,
+    )
+    with TestClient(app) as bounded:
+        declared = bounded.put("/artifacts", content=b"12345", headers=OCTETS)
+        streamed = bounded.put("/artifacts", content=iter((b"123", b"45")), headers=OCTETS)
+    assert declared.status_code == 413
+    assert streamed.status_code == 413
+    assert list((tmp_path / "objects").iterdir()) == []
+
+
+def test_upload_gate_caps_concurrency_and_rate() -> None:
+    gate = UploadGate(max_concurrent=1, uploads_per_minute=2, timeout_seconds=10)
+
+    async def exercise() -> None:
+        async with gate.admit():
+            with pytest.raises(UploadAdmissionRejected):
+                async with gate.admit():
+                    pytest.fail("concurrent upload was admitted")
+        async with gate.admit():
+            pass
+        with pytest.raises(UploadAdmissionRejected):
+            async with gate.admit():
+                pytest.fail("rate-limited upload was admitted")
+
+    asyncio.run(exercise())
 
 
 def test_invalid_link_values_return_422_without_echoing_input(client: TestClient) -> None:
