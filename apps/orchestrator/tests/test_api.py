@@ -85,17 +85,23 @@ def test_unknown_engagement(client: TestClient) -> None:
 def test_state_ledger_and_exclusive_cursor(client: TestClient, service_urls: tuple[str, str]) -> None:
     first, other = engagements(service_urls[0], [EngagementState.INIT_SCOPING] * 2)
     state_path = f"/engagements/{first}/state"
-    assert client.get(state_path).json()["state"] == "INIT_SCOPING"
+    initial = client.get(state_path)
+    assert initial.json()["state"] == "INIT_SCOPING"
+    assert initial.headers["X-Killswitch-Epoch"] == "0"
     assert ledger(client, first) == []
     digest = stop_hash(client, first)
     stop_hash(client, other)
-    assert client.get(state_path).json()["state"] == "HALTED_KILLSWITCH"
+    halted = client.get(state_path)
+    assert halted.json()["state"] == "HALTED_KILLSWITCH"
     record, = ledger(client, first)
     assert isinstance(record.event, TransitionEvent)
     assert record.event.engagement_id == str(first)
     assert record.event.from_state == EngagementState.INIT_SCOPING
     assert record.event.to_state == EngagementState.HALTED_KILLSWITCH
     assert record.record_hash == digest
+    assert halted.headers["X-Killswitch-Epoch"] == str(record.seq_id)
+    with Redis.from_url(service_urls[1], decode_responses=True) as redis:
+        assert redis.get(f"redops:killswitch:v1:{first}") == f"{record.seq_id}:1"
     assert ledger(client, first, record.seq_id - 1) == [record]
     assert ledger(client, first, record.seq_id) == []
 
@@ -203,14 +209,18 @@ def test_stop_persists_during_notification_outage(
         raise RedisConnectionError("test outage")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Redis, "publish", unavailable)
+        patch.setattr(Redis, "eval", unavailable)
         response = client.post(path, content=b"malformed", headers={"Content-Type": "application/json"})
     assert response.status_code == 200
     assert response.json()["notification_published"] is False
+    reconciled = client.get(f"/engagements/{engagement_id}/state")
+    record, = ledger(client, engagement_id)
+    assert reconciled.headers["X-Killswitch-Epoch"] == str(record.seq_id)
+    with Redis.from_url(service_urls[1], decode_responses=True) as redis:
+        assert redis.get(f"redops:killswitch:v1:{engagement_id}") == f"{record.seq_id}:1"
     retry = client.post(path)
     assert retry.status_code == 200
     assert retry.json()["notification_published"] is True
-    record, = ledger(client, engagement_id)
     assert record.record_hash == response.json()["ledger_hash"] == retry.json()["ledger_hash"]
 
 

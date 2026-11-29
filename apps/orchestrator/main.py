@@ -28,7 +28,7 @@ from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receip
 from deps import Services, services
 from engagements import router as engagements_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_state, halt_engagement, read_ledger,
+    AuditReplayConflict, EngagementNotFound, get_killswitch_control, halt_engagement, read_ledger,
     record_audit_event, record_review_transition,
 )
 from signatures import load_operator_public_keys
@@ -56,6 +56,45 @@ class StopResponse(BaseModel):
     next_state: Literal[EngagementState.HALTED_KILLSWITCH] = EngagementState.HALTED_KILLSWITCH
     ledger_hash: str | None
     notification_published: bool
+
+
+KILLSWITCH_CHANNEL = "redops:killswitch"
+KILLSWITCH_EPOCH_HEADER = "X-Killswitch-Epoch"
+KILLSWITCH_CONTROL_SCRIPT = """
+local current = redis.call('GET', KEYS[1])
+local incoming_epoch = ARGV[1]
+if current then
+    local separator = string.find(current, ':', 1, true)
+    if not separator then return redis.error_reply('invalid killswitch control') end
+    local current_epoch = string.sub(current, 1, separator - 1)
+    if #current_epoch > #incoming_epoch
+       or (#current_epoch == #incoming_epoch and current_epoch > incoming_epoch) then
+        return 0
+    end
+    if current_epoch == incoming_epoch and current ~= ARGV[2] then
+        return redis.error_reply('conflicting killswitch control')
+    end
+end
+redis.call('SET', KEYS[1], ARGV[2])
+if ARGV[3] == '1' then redis.call('PUBLISH', ARGV[4], ARGV[5]) end
+return 1
+"""
+
+
+def publish_killswitch_control(
+    publisher: Redis, engagement_id: UUID, state: EngagementState, epoch: int,
+) -> bool:
+    """Monotonically mirror one durable ledger control point into Redis."""
+    halted = state == EngagementState.HALTED_KILLSWITCH
+    token = f"{epoch}:{int(halted)}"
+    payload = json.dumps({
+        "engagement_id": str(engagement_id), "state": state, "epoch": epoch,
+    })
+    result = publisher.eval(
+        KILLSWITCH_CONTROL_SCRIPT, 1, f"redops:killswitch:v1:{engagement_id}",
+        str(epoch), token, str(int(halted)), KILLSWITCH_CHANNEL, payload,
+    )
+    return result == 1
 
 
 async def validate_audit_wire(request: Request) -> None:
@@ -156,9 +195,18 @@ def create_app(
         return JSONResponse(status_code=exc.status_code, content={"reason": exc.reason})
 
     @app.get("/engagements/{id}/state")
-    def state(id: UUID, resources: Resources) -> StateResponse:
+    def state(id: UUID, resources: Resources, response: Response) -> StateResponse:
         with resources.database.connection() as conn:
-            return StateResponse(state=get_state(conn, id))
+            current, epoch = get_killswitch_control(conn, id)
+        response.headers[KILLSWITCH_EPOCH_HEADER] = str(epoch)
+        # The immutable transition row is replayable authority. A read repairs
+        # a missed publication, while Redis failure leaves the DB response valid
+        # so M3/M4 can still deny from the authoritative state and epoch.
+        try:
+            publish_killswitch_control(resources.notifications, id, current, epoch)
+        except RedisError:
+            pass
+        return StateResponse(state=current)
 
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
@@ -262,14 +310,14 @@ def create_app(
     def killswitch(id: UUID, resources: Resources) -> StopResponse:
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
-        # Publish after commit. A retry publishes again without duplicating the journal row.
+            current, epoch = get_killswitch_control(conn, id)
+        # The committed ledger row remains a replayable outbox if this immediate
+        # monotonic Redis mirror or Pub/Sub delivery fails.
         try:
-            resources.notifications.publish("redops:killswitch", json.dumps({
-                "engagement_id": str(id), "state": EngagementState.HALTED_KILLSWITCH,
-            }))
+            published = publish_killswitch_control(resources.notifications, id, current, epoch)
         except RedisError:
             return StopResponse(ledger_hash=digest, notification_published=False)
-        return StopResponse(ledger_hash=digest, notification_published=True)
+        return StopResponse(ledger_hash=digest, notification_published=published)
 
     @app.post(
         "/engagements/{id}/transition",
@@ -299,6 +347,18 @@ def create_app(
             return killswitch(id, resources)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)
+            if event.from_state == EngagementState.HALTED_KILLSWITCH:
+                current, epoch = get_killswitch_control(conn, id)
+            else:
+                current = None
+                epoch = 0
+        # A signed reset advances the same durable control epoch. Until this
+        # mirror succeeds, stale Redis stop state continues to fail closed.
+        if current is not None:
+            try:
+                publish_killswitch_control(resources.notifications, id, current, epoch)
+            except RedisError:
+                pass
         return ReviewResponse(next_state=event.to_state, ledger_hash=digest)
 
     return app

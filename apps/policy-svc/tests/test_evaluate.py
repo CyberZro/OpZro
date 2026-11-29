@@ -30,6 +30,7 @@ ROE = ROOT / "tests/fixtures/roe_sample.json"
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 TS = "2026-12-01T12:00:00Z"
 HEADER = "X-Policy-Reservation"
+EPOCH_HEADER = "X-Policy-Killswitch-Epoch"
 
 
 @pytest.fixture(scope="module")
@@ -81,11 +82,15 @@ def decision(response: httpx.Response, expected: bool) -> None:
     assert body["allow"] is expected, body
     assert isinstance(body["reason"], str) and body["reason"]
     assert bool(response.headers.get(HEADER)) is expected
+    assert bool(response.headers.get(EPOCH_HEADER)) is expected
 
 
 def ready(request: httpx.Request) -> httpx.Response:
     assert request.method == "GET" and request.url.path.endswith("/state")
-    return httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"})
+    return httpx.Response(
+        200, json={"state": "CONTROLLED_VALIDATION"},
+        headers={"X-Killswitch-Epoch": "0"},
+    )
 
 
 @dataclass
@@ -261,14 +266,18 @@ def test_fuzz_invalid_fields(fuzz_client: tuple[TestClient, str], field: str, va
 @pytest.mark.parametrize("state", ["INIT_SCOPING", "DISCOVERY_PASSIVE", "AWAITING_HITL_GATE", "UNKNOWN"])
 def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
     _, digest = sandbox.provision()
-    with sandbox.service(state=lambda _: httpx.Response(200, json={"state": state})) as client:
+    with sandbox.service(state=lambda _: httpx.Response(
+        200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
+    )) as client:
         decision(client.post("/evaluate", json=envelope(digest)), False)
 
 
 def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision()
     state = "CONTROLLED_VALIDATION"
-    with sandbox.service(state=lambda _: httpx.Response(200, json={"state": state})) as client:
+    with sandbox.service(state=lambda _: httpx.Response(
+        200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
+    )) as client:
         admitted = client.post("/evaluate", json=envelope(digest))
         decision(admitted, True)
         assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)

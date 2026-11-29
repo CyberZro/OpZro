@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::{
     Reply,
-    breaker::Breaker,
+    breaker::{Breaker, cancel_reservation},
     delivery::Outbox,
     deny,
     evidence_client::EvidenceClient,
@@ -92,6 +92,7 @@ impl Timing {
                 "state"
                     | "admission_lock"
                     | "evaluate"
+                    | "killswitch_epoch"
                     | "resolve"
                     | "origin_status"
                     | "body"
@@ -343,6 +344,9 @@ impl Transport {
     pub fn evidence(&self) -> Option<&EvidenceClient> {
         self.evidence.as_ref()
     }
+    pub fn engagements(&self) -> Vec<Uuid> {
+        self.workspaces.keys().copied().collect()
+    }
 
     /// State has already been checked by the listener; TLS inner requests use
     /// the same listener precheck before invoking this method.
@@ -512,6 +516,35 @@ impl Transport {
             }
         };
         Timing::record(&timing, "evaluate", phase_started);
+        let phase_started = Instant::now();
+        let epoch_check = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => Err(crate::policy_client::StateError::PreconditionFailed),
+            result = Timing::measure_work(
+                &timing,
+                self.policy.check_epoch(id, reservation.killswitch_epoch),
+            ) => result,
+        };
+        Timing::record(&timing, "killswitch_epoch", phase_started);
+        if let Err(error) = epoch_check {
+            // The reservation CAS and this cancellation share M3's exact
+            // receipt. No origin status is fabricated and the rate debit is
+            // retained. Cleanup cannot delay the emergency denial; M3 keeps
+            // the worker slot fail-closed until this exact CAS succeeds.
+            let redis = self.redis.clone();
+            tokio::spawn(async move {
+                let _ = cancel_reservation(&redis, id, reservation.id).await;
+            });
+            drop(admission_lock);
+            return match error {
+                crate::policy_client::StateError::PreconditionFailed => {
+                    stop_response(&self.breaker)
+                }
+                crate::policy_client::StateError::Unavailable => {
+                    deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE")
+                }
+            };
+        }
         drop(admission_lock);
         // Own all work from reservation onward. Dropping the client response
         // future cannot cancel evidence/accounting after an origin status.
@@ -520,7 +553,7 @@ impl Transport {
             transport
                 .execute(
                     id,
-                    reservation,
+                    reservation.id,
                     parts.method,
                     parts.headers,
                     body,

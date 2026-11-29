@@ -90,6 +90,17 @@ jobs during outages. An unavailable/full outbox fails acceptance instead of
 returning a false 202. Evidence promotion still requires the actual durable
 artifact and ledger link through the existing evidence verification gate.
 
+## Durable killswitch control
+
+Every halt transition and signed reset already appends an immutable ledger row
+in the same transaction as `engagements.current_state`; that row is the
+killswitch outbox. Its sequence is exposed as `X-Killswitch-Epoch` on the state
+API. M2 monotonically mirrors `<epoch>:<halted>` into
+`redops:killswitch:v1:<engagement>` and publishes halt notices in the same Redis
+Lua operation. A failed mirror never changes the committed halt: later state
+reads replay the ledger-derived control, while M3 and M4 compare the durable
+epoch and fail closed until Redis catches up.
+
 Run the full suite with disposable `ORCHESTRATOR_TEST_DATABASE_URL` and
 `ORCHESTRATOR_TEST_REDIS_URL`, followed by `mypy --strict` using this service's
 configuration. New delivery tests cover durable acceptance, restart and lost

@@ -51,8 +51,13 @@ their receipt for operator reconciliation; a proxy-generated error does not
 count as an origin completion. The reservation remains held through bounded
 response capture and durable evidence processing. Client disconnects do not
 cancel finalization.
-Killswitch notifications cancel origin work and upgraded TLS sessions. A local
-stop latch requires restarting the proxy after an authorized manual M2 reset.
+Killswitch notifications cancel origin work and upgraded TLS sessions. At
+startup the subscriber reconciles every provisioned engagement against M2's
+durable halt/reset ledger epoch before admission opens. After M3 reserves, M4
+rechecks that exact epoch with M2 before origin work; a mismatch or unavailable
+authority cancels the worker reservation without fabricating an origin status.
+A local stop latch requires restarting the proxy after an authorized manual M2
+reset.
 
 Within one proxy process, a shared per-engagement mutex serializes policy
 evaluation and Redis completion as separate metadata operations. This avoids
@@ -98,10 +103,11 @@ exchange record or waiting for unrelated outbox I/O. A newly observed 5xx
 immediately blocks later evaluations until that exact M3 commit is confirmed.
 The accounting gate is released after M3 responds; local evidence delivery and
 cleanup do not hold the admission gate.
-Evaluations that already started under the fair accounting gate may finish with
-their existing reservation; this preserves the original in-flight ordering and
-worker cap. The local consecutive breaker remains prompt and independent of
-delivery retries. This is not a new cross-replica ordering guarantee.
+Evaluations that already started under the fair accounting gate may finish M3
+policy work, but their reservation epoch must still match durable M2 authority
+before target egress. Changed epochs are cancelled while retaining their rate
+debit. The local consecutive breaker remains prompt and independent of delivery
+retries.
 
 New finalized records retain `settled: false` on disk. If a process stops after
 M3 commits but before local deletion, restart conservatively blocks the recovered
