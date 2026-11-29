@@ -5,10 +5,11 @@ mod mock_redis;
 #[path = "support/auth.rs"]
 mod proxy_auth;
 
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{fs, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
 
 use mock_redis::{MockRedis, Subscription};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -28,8 +29,10 @@ struct Gateway {
     proxy: SocketAddr,
     orchestrator: TcpListener,
     policy: TcpListener,
+    evidence: TcpListener,
     target: TcpListener,
     redis: Subscription,
+    outbox: PathBuf,
 }
 
 impl Gateway {
@@ -37,7 +40,11 @@ impl Gateway {
         let redis = MockRedis::start().await;
         let orchestrator = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let policy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evidence = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = std::env::temp_dir().join(format!("m4-gateway-{}", Uuid::new_v4()));
+        let outbox = root.join("outbox");
+        fs::create_dir(&root).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_scoped-proxy"))
             .env("SCOPED_PROXY_LISTEN", "127.0.0.1:0")
             .env(
@@ -48,6 +55,11 @@ impl Gateway {
                 "POLICY_URL",
                 format!("http://{}", policy.local_addr().unwrap()),
             )
+            .env(
+                "EVIDENCE_URL",
+                format!("http://{}", evidence.local_addr().unwrap()),
+            )
+            .env("SCOPED_PROXY_REJECTION_OUTBOX_DIR", &outbox)
             .env("REDIS_URL", format!("redis://{}", redis.address()))
             .env("M4_AUDIT_TOKEN", TEST_TOKEN)
             .env(
@@ -58,6 +70,7 @@ impl Gateway {
                 ]),
             )
             .env("TOKIO_WORKER_THREADS", "2")
+            .env_remove("SCOPED_PROXY_OUTBOX_DIR")
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -75,8 +88,10 @@ impl Gateway {
             proxy,
             orchestrator,
             policy,
+            evidence,
             target,
             redis: subscription,
+            outbox,
         };
         // A missing ID distinguishes an acknowledged subscription from setup.
         timeout(SETUP, async {
@@ -165,6 +180,34 @@ impl Gateway {
     }
 }
 
+async fn acknowledge_evidence(listener: &TcpListener) -> Vec<u8> {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "PUT /artifacts HTTP/1.1\r\n");
+    let mut length = None;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).await.unwrap();
+    reader
+        .get_mut()
+        .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    body
+}
+
 async fn read_reply(mut stream: TcpStream) -> (u16, Value) {
     let mut wire = String::new();
     stream.read_to_string(&mut wire).await.unwrap();
@@ -207,16 +250,33 @@ async fn enforces_state_at_the_listener_before_any_reservation_or_target_connect
             );
             upstream.write_all(response.as_bytes()).await.unwrap();
             if code == 403 {
-                let body = mock_audit::acknowledge_audit(
-                    &gateway.orchestrator,
-                    Uuid::parse_str(ID).unwrap(),
-                    TEST_TOKEN,
-                )
-                .await;
+                let (artifact, (event_id, body, _)) = tokio::join!(
+                    acknowledge_evidence(&gateway.evidence),
+                    mock_audit::respond_to_audit(
+                        &gateway.orchestrator,
+                        Uuid::parse_str(ID).unwrap(),
+                        TEST_TOKEN,
+                        201,
+                    )
+                );
                 assert_eq!(body["event_type"], "TUNNEL_REJECTED");
                 assert_eq!(
                     body["payload"],
-                    json!({"reason":reason,"phase":"before_200","prefix_hex":""})
+                    json!({
+                        "reason":reason,
+                        "phase":"before_200",
+                        "prefix_hex":"",
+                        "evidence_sha256":format!("{:x}", Sha256::digest(&artifact)),
+                    })
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&artifact).unwrap(),
+                    json!({
+                        "diagnostic_id":event_id,
+                        "engagement_id":ID,
+                        "reason":reason,
+                        "prefix_hex":"",
+                    })
                 );
             }
             assert_eq!(read_reply(caller).await, (code, json!({"reason":reason})));
@@ -275,9 +335,9 @@ async fn redis_stop_preempts_an_in_flight_state_check() {
 }
 
 #[tokio::test]
-async fn redis_stop_preempts_a_slow_audit_append() {
+async fn audit_outage_leaves_pre_200_rejection_in_the_durable_outbox() {
     timeout(SETUP, async {
-        let mut gateway = Gateway::start().await;
+        let gateway = Gateway::start().await;
         let caller = gateway.request(true, &[ID]).await;
         let mut state = gateway.state_call().await;
         let body = br#"{"state":"CONTROLLED_VALIDATION"}"#;
@@ -287,6 +347,7 @@ async fn redis_stop_preempts_a_slow_audit_append() {
         );
         state.write_all(head.as_bytes()).await.unwrap();
         state.write_all(body).await.unwrap();
+        let _artifact = acknowledge_evidence(&gateway.evidence).await;
         let (mut pending, _) = gateway.orchestrator.accept().await.unwrap();
         let mut first = String::new();
         BufReader::new(&mut pending)
@@ -297,15 +358,22 @@ async fn redis_stop_preempts_a_slow_audit_append() {
             first,
             format!("POST /engagements/{ID}/audit-events HTTP/1.1\r\n")
         );
-        let reply = timeout(Duration::from_millis(100), async {
-            gateway.redis.send_halt(Uuid::parse_str(ID).unwrap()).await;
-            read_reply(caller).await
-        })
-        .await
-        .expect("stop waited for the audit acknowledgement");
-        assert_eq!(reply, (412, json!({"reason":"PRECONDITION_FAILED"})));
+        assert_eq!(
+            read_reply(caller).await,
+            (403, json!({"reason":"OPAQUE_TUNNEL_NOT_ALLOWED"}))
+        );
+        let records: Vec<_> = fs::read_dir(&gateway.outbox)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "unacknowledged audit lost its outbox record"
+        );
         gateway.assert_no_egress().await;
     })
     .await
-    .expect("audit preemption test timed out");
+    .expect("durable rejection test timed out");
 }
