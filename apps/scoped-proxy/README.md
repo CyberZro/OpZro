@@ -2,11 +2,28 @@
 
 Run the proxy on the trusted service network. Its operator-provisioned inputs are
 `ORCHESTRATOR_URL`, `POLICY_URL`, `EVIDENCE_URL`, `REDIS_URL`, `M4_AUDIT_TOKEN`,
-and `SCOPED_PROXY_WORKSPACE_DIR`. `SCOPED_PROXY_LISTEN` defaults to
-`127.0.0.1:8080`. Admission stays closed until the Redis killswitch subscription
-is acknowledged. Each plaintext request and CONNECT supplies exactly one
-`X-Security-Assessment-ID`. Decrypted requests inherit the CONNECT engagement;
-conflicting or duplicate inner IDs are rejected.
+`SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
+`SCOPED_PROXY_LISTEN` defaults to `127.0.0.1:8080`. Admission stays closed until
+the Redis killswitch subscription is acknowledged. Each plaintext request and
+CONNECT supplies exactly one `X-Security-Assessment-ID` and one short-lived
+`Proxy-Authorization` capability. Decrypted requests inherit the authenticated
+CONNECT engagement; conflicting or duplicate inner IDs are rejected.
+
+`SCOPED_PROXY_CLIENT_PUBLIC_KEYS` is an operator-provisioned JSON array. Each
+entry contains one canonical `engagement_id` and its workload's 32-byte Ed25519
+`ed25519_public_key` as 64 lowercase hexadecimal characters. Duplicate IDs,
+unknown fields, non-canonical IDs, malformed keys, and an empty map fail startup.
+Private keys remain with the authorized workload.
+
+The proxy authentication value is
+`RedOps-Ed25519 <expires_unix>.<signature_hex>`. The signature covers the exact
+UTF-8 bytes `redops-scoped-proxy-capability-v1\n<canonical engagement UUID>\n<expires_unix>`.
+Expiration must be a canonical decimal Unix timestamp no more than five minutes
+in the future. Missing, duplicate, expired, malformed, engagement-mismatched, or
+invalid signatures receive `407 PROXY_AUTHENTICATION_REQUIRED` before any M2,
+M3, M7, workspace CA, or origin operation. Proxy credentials are removed before
+origin forwarding and evidence capture; the canonical assessment header remains
+in both as required by the attribution invariant.
 
 Provision a directory named with the canonical engagement UUID under
 `SCOPED_PROXY_WORKSPACE_DIR`:
