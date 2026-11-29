@@ -21,6 +21,8 @@ use tokio::{
 use uuid::Uuid;
 
 pub const ID: &str = "fb66cc64-81d2-4a0e-94db-324575c967c1";
+const PLAN_ID: &str = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1";
+const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 pub const LIMIT: Duration = Duration::from_secs(15);
 pub const REQUEST: &[u8] = b"\x00\xffrequest\r\n\x80";
 pub const RESPONSE: &[u8] = b"\x00\xferesponse\r\n\x81";
@@ -176,6 +178,14 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     "state" if wire.line.contains("/state ") => (
                         200,
                         json!({"state":"CONTROLLED_VALIDATION"})
+                            .to_string()
+                            .into_bytes(),
+                        false,
+                        false,
+                    ),
+                    "state" if wire.line.contains("/active-plan ") => (
+                        200,
+                        json!({"plan":{"id":PLAN_ID},"approved_plan_hash":PLAN_HASH})
                             .to_string()
                             .into_bytes(),
                         false,

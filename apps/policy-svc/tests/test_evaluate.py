@@ -30,6 +30,33 @@ ROE = ROOT / "tests/fixtures/roe_sample.json"
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 TS = "2026-12-01T12:00:00Z"
 HEADER = "X-Policy-Reservation"
+PLAN_ID = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1"
+PLAN_HASH = "ab" * 32
+EMPTY_BODY = hashlib.sha256(b"").hexdigest()
+
+
+def approved_action(**overrides: object) -> dict[str, object]:
+    return {
+        "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
+        "path_and_query": "/v1/report", "headers": [], "body_sha256": EMPTY_BODY,
+        "expected_delta": "Read the approved report", "max_executions": 10_000,
+        "expires_at": "2030-01-01T00:00:00Z", "nonce": "05a9df1b-9d97-42f8-b7eb-4cb70f474c42",
+        **overrides,
+    }
+
+
+def active_plan(engagement: str, **action_overrides: object) -> dict[str, object]:
+    action = approved_action(**action_overrides)
+    canonical = json.dumps(action, sort_keys=True, separators=(",", ":"))
+    return {
+        "plan": {
+            "id": PLAN_ID, "engagement_id": engagement, "blast_radius": "READ_ONLY",
+            "approved_action": action, "action_digest": hashlib.sha256(canonical.encode()).hexdigest(),
+            "approver_sig": {"signer_id": "reviewer", "signature": "00" * 64},
+            "second_approver_sig": None,
+        },
+        "approved_plan_hash": PLAN_HASH,
+    }
 
 
 @pytest.fixture(scope="module")
@@ -68,8 +95,11 @@ def envelope(digest: str, **overrides: object) -> dict[str, object]:
     return {
         "manifest_hash": digest,
         "request": {
-            "method": "GET", "host": "api.staging.example.com", "ip": "198.51.100.7",
-            "path": "/v1/report", "ts": TS, **overrides,
+            "method": "GET", "scheme": "https", "authority": "api.staging.example.com:443",
+            "host": "api.staging.example.com", "ip": "198.51.100.7", "path": "/v1/report",
+            "path_and_query": "/v1/report", "headers": [], "body_sha256": EMPTY_BODY,
+            "ts": TS, "approved_plan_id": PLAN_ID, "approved_plan_hash": PLAN_HASH,
+            **overrides,
         },
     }
 
@@ -84,8 +114,9 @@ def decision(response: httpx.Response, expected: bool) -> None:
 
 
 def ready(request: httpx.Request) -> httpx.Response:
-    assert request.method == "GET" and request.url.path.endswith("/state")
-    return httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"})
+    assert request.method == "GET" and request.url.path.endswith("/active-plan")
+    engagement = request.url.path.split("/")[-2]
+    return httpx.Response(200, json=active_plan(engagement))
 
 
 @dataclass
@@ -159,7 +190,7 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
 
     def fixture_state(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/engagements/{engagement}/state"
+        assert request.url.path == f"/engagements/{engagement}/active-plan"
         return ready(request)
 
     with sandbox.service(state=fixture_state) as client:
@@ -171,10 +202,62 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
             {"ts": "2026-12-13T12:00:00Z"},
         ):
             decision(client.post("/evaluate", json=envelope(digest, **overrides)), False)
-        for host in ("api.staging.example.com", "web-app.staging.example.internal"):
-            accepted = client.post("/evaluate", json=envelope(digest, host=host))
-            decision(accepted, True)
-            assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+        accepted = client.post("/evaluate", json=envelope(digest))
+        decision(accepted, True)
+        assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+
+    host = "web-app.staging.example.internal"
+    with sandbox.service(state=lambda request: httpx.Response(
+        200, json=active_plan(engagement, authority=f"{host}:443"),
+    )) as client:
+        accepted = client.post("/evaluate", json=envelope(
+            digest, host=host, authority=f"{host}:443",
+        ))
+        decision(accepted, True)
+        assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+
+
+def test_active_plan_binds_every_forwarded_request_component(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    mutations = [
+        {"method": "POST"},
+        {"scheme": "http"},
+        {"authority": "api.staging.example.com:444"},
+        {"path_and_query": "/v1/report?format=raw"},
+        {"headers": [{"name": "authorization", "value_hex": "4265617265722073746f6c656e"}]},
+        {"body_sha256": "00" * 32},
+        {"approved_plan_id": str(uuid4())},
+        {"approved_plan_hash": "cd" * 32},
+    ]
+    with sandbox.service() as client:
+        for mutation in mutations:
+            rejected = client.post("/evaluate", json=envelope(digest, **mutation))
+            decision(rejected, False)
+            assert rejected.json()["reason"] in {
+                "INVALID_REQUEST", "PLAN_BINDING_MISMATCH", "PLAN_MISMATCH",
+            }
+        bucket = sandbox.store._read(sandbox.store._key(engagement))[1]
+        assert bucket.active_workers == 0 and bucket.plan_uses == {}
+
+
+def test_plan_expiry_and_execution_limit_prevent_replay(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    with sandbox.service(state=lambda _: httpx.Response(
+        200, json=active_plan(engagement, max_executions=1),
+    )) as client:
+        admitted = client.post("/evaluate", json=envelope(digest))
+        decision(admitted, True)
+        assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)
+        replay = client.post("/evaluate", json=envelope(digest))
+        assert replay.json() == {"allow": False, "reason": "PLAN_LIMIT_DENIED"}
+
+    other, other_digest = sandbox.provision()
+    with sandbox.service(state=lambda _: httpx.Response(
+        200, json=active_plan(other, expires_at="2026-12-01T12:00:00Z"),
+    )) as client:
+        expired = client.post("/evaluate", json=envelope(other_digest))
+        assert expired.json() == {"allow": False, "reason": "PLAN_EXPIRED"}
+        assert sandbox.store._read(sandbox.store._key(other))[1].plan_uses == {}
 
 
 def test_client_cannot_backdate_service_window(sandbox: Sandbox) -> None:
@@ -249,7 +332,10 @@ def fuzz_client(sandbox: Sandbox) -> Iterator[tuple[TestClient, str]]:
 
 
 @settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(field=st.sampled_from(["method", "host", "ip", "path", "ts", "extra"]), value=json_values)
+@given(field=st.sampled_from([
+    "method", "scheme", "authority", "host", "ip", "path", "path_and_query", "headers",
+    "body_sha256", "ts", "approved_plan_id", "approved_plan_hash", "extra",
+]), value=json_values)
 def test_fuzz_invalid_fields(fuzz_client: tuple[TestClient, str], field: str, value: object) -> None:
     # Retain a valid hash and all other fields so a bad field alone must cause denial.
     client, digest = fuzz_client
@@ -268,7 +354,10 @@ def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
 def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision()
     state = "CONTROLLED_VALIDATION"
-    with sandbox.service(state=lambda _: httpx.Response(200, json={"state": state})) as client:
+    def current(request: httpx.Request) -> httpx.Response:
+        return ready(request) if state == "CONTROLLED_VALIDATION" else httpx.Response(409)
+
+    with sandbox.service(state=current) as client:
         admitted = client.post("/evaluate", json=envelope(digest))
         decision(admitted, True)
         assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)

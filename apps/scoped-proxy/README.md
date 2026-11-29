@@ -37,6 +37,16 @@ to 1 MiB each; oversized or incomplete exchanges produce an error instead of an
 unchecked response. Existing opaque-tunnel classification and closure rules
 remain in `src/tls.rs`.
 
+Before policy evaluation, the proxy buffers the bounded request body and builds
+the exact action identity used by M3: method, scheme, normalized authority with
+explicit port, unchanged path/query, sorted lowercase end-to-end header names
+with raw values encoded as hexadecimal, and body SHA-256. Proxy-managed `Host`,
+`Content-Length`, `Connection`, and attribution headers are deterministic and
+excluded from the approved header list. M4 resolves the current ledger-bound
+plan from M2 and includes its ID and row hash in the policy request. M3 repeats
+that lookup and denies any stale binding or action mismatch before returning a
+reservation; the origin socket is opened only after that reservation.
+
 In synchronous compatibility mode, before returning an origin response the proxy uploads its forwarded request
 and response metadata and exact entity-body bytes as a JSON artifact with
 hexadecimal bodies, then obtains an M2 audit receipt binding the artifact's

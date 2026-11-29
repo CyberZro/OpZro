@@ -1,7 +1,7 @@
 # Policy admission and settlement
 
 Admission still reads and SHA-256 verifies the active manifest file on every
-request, then checks fresh Redis state/time and M2 state. Admission obtains
+request, then checks fresh Redis state/time and M2's active validation plan. Admission obtains
 the bucket, receipt count and Redis `TIME` in one atomic Lua snapshot, saving
 one Redis round trip compared with separate snapshot and clock commands.
 Bucket arithmetic stays in Python, and each CAS retry takes a new snapshot.
@@ -12,13 +12,19 @@ after a cache hit. The bounded
 manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
-snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
+snapshot and clock, then starts a new M2 active-plan GET while evaluating OPA. Both
 results must allow before the reservation CAS. State denial or failure takes
 precedence over the policy result, as before. An OPA query may therefore run
 during an eventual M2 denial;
 it accesses only the configured policy service and cannot authorize egress.
 Backwards accounting time and invalid accounting retain their earlier priority.
-There is no cached state or cached allow.
+There is no cached state, plan, or allow. M3 compares the active plan identity,
+scheme, normalized authority and port, method, raw path/query, canonical header
+bytes, and body digest before the reservation CAS. The same CAS increments the
+plan's retained execution count; completion never refunds it. Plan expiry uses
+fresh service UTC after the authority check joins, and expiry or count exhaustion
+denies without a reservation. Preserve `plan_uses` with the existing durable
+engagement bucket during backup, restore, and archival.
 
 After M2 joins an initial OPA allow, admission samples UTC again. It requests a
 full fresh OPA evaluation if the clock is naive, moved backwards, crossed a UTC

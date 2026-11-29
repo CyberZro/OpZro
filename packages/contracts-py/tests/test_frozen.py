@@ -12,7 +12,7 @@ import contracts
 from contracts.events import AuditEvent, Ed25519Signature, RecordedAuditEvent, TransitionEvent
 from contracts.findings import AssetEdge, AssetNode, AttackChain, Finding, FindingStatus
 from contracts.ledger import LedgerRecord
-from contracts.plans import ValidationPlan
+from contracts.plans import ApprovedAction, ApprovedHeader, ValidationPlan
 from contracts.roe import Engagement, RoeManifest
 from contracts.tasks import WorkflowTask
 
@@ -43,6 +43,16 @@ def examples() -> Iterator[BaseModel]:
         audit.model_dump(), event_id="2cd7c35f-c5cd-4e9f-817c-00f0ce7fd2dd",
         engagement_id="340a1421-c1d6-482c-9ed7-a363ffbb6913", occurred_at=event.occurred_at,
     ))
+    header = ApprovedHeader(name="authorization", value_hex="4265617265722074657374")
+    yield header
+    action = ApprovedAction.model_validate({
+        "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
+        "path_and_query": "/v1/report?format=json", "headers": [header.model_dump()],
+        "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "expected_delta": "Read the approved report", "max_executions": 1,
+        "expires_at": "2026-12-02T00:00:00Z", "nonce": "05a9df1b-9d97-42f8-b7eb-4cb70f474c42",
+    })
+    yield action
     yield ValidationPlan.model_validate({
         "id": "plan-1", "engagement_id": engagement.id, "blast_radius": "READ_ONLY",
     })

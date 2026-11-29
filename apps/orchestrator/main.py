@@ -12,6 +12,7 @@ from uuid import UUID
 
 from contracts.events import ActorType, AuditEvent, EngagementState, TransitionEvent
 from contracts.ledger import LedgerRecord
+from contracts.plans import ValidationPlan
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -28,7 +29,7 @@ from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receip
 from deps import Services, services
 from engagements import router as engagements_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_state, halt_engagement, read_ledger,
+    AuditReplayConflict, EngagementNotFound, get_active_plan, get_state, halt_engagement, read_ledger,
     record_audit_event, record_review_transition,
 )
 from signatures import load_operator_public_keys
@@ -39,6 +40,11 @@ Resources = Annotated[Services, Depends(services)]
 
 class StateResponse(BaseModel):
     state: EngagementState
+
+
+class ActivePlanResponse(BaseModel):
+    plan: ValidationPlan
+    approved_plan_hash: str
 
 
 class TransitionError(BaseModel):
@@ -160,6 +166,20 @@ def create_app(
         with resources.database.connection() as conn:
             return StateResponse(state=get_state(conn, id))
 
+    @app.get(
+        "/engagements/{id}/active-plan",
+        responses={
+            403: {"model": TransitionError, "description": "Stored plan approvals are invalid."},
+            404: {"model": TransitionError, "description": "Unknown engagement."},
+            409: {"model": TransitionError, "description": "No unchanged plan is active."},
+            422: {"model": TransitionError, "description": "The active row lacks an exact action."},
+        },
+    )
+    def active_plan(id: UUID, resources: Resources) -> ActivePlanResponse:
+        with resources.database.connection() as conn:
+            plan, digest = get_active_plan(conn, id, keys)
+        return ActivePlanResponse(plan=plan, approved_plan_hash=digest)
+
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
                since: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0) -> list[LedgerRecord]:
@@ -276,11 +296,11 @@ def create_app(
         responses={
             403: {
                 "model": TransitionError,
-                "description": "A required human signature is missing or invalid, or an optional signature is invalid.",
+                "description": "A transition or plan-approval signature is missing or invalid.",
             },
             404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
             409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing plan binding."},
+            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or incomplete plan action/binding."},
         },
     )
     def transition(id: UUID, event: TransitionEvent, resources: Resources) -> ReviewResponse | StopResponse:

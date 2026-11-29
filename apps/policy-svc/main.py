@@ -14,20 +14,21 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
-from typing import TypedDict
+from typing import Self, TypedDict
 from uuid import UUID, uuid4
 
 import httpx
-from contracts.events import EngagementState
+from contracts.plans import ApprovedHeader, ValidationPlan
 from contracts.roe import ExecutionMode, RoeManifest
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from redis import Redis
 from redis.exceptions import RedisError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -40,16 +41,50 @@ from settlements import (
 class HttpRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     method: str
+    scheme: str
+    authority: str
     host: str
     ip: str
     path: str
+    path_and_query: str
+    headers: tuple[ApprovedHeader, ...]
+    body_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     ts: str
+    approved_plan_id: UUID
+    approved_plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def canonical_destination(self) -> Self:
+        if self.scheme not in ("http", "https") or self.path != self.path_and_query.split("?", 1)[0]:
+            raise ValueError("inconsistent canonical request target")
+        if self.authority.startswith("["):
+            closing = self.authority.find("]")
+            if closing < 2 or self.authority[closing + 1:closing + 2] != ":":
+                raise ValueError("authority requires an explicit port")
+            authority_host = self.authority[1:closing]
+            port = self.authority[closing + 2:]
+        else:
+            if self.authority.count(":") != 1:
+                raise ValueError("authority requires an explicit port")
+            authority_host, port = self.authority.rsplit(":", 1)
+        if (
+            authority_host != self.host or authority_host != authority_host.lower()
+            or not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65_535
+        ):
+            raise ValueError("authority is not normalized")
+        return self
 
 
 class Evaluation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
     request: HttpRequest
+
+
+class ActivePlanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    plan: ValidationPlan
+    approved_plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class Decision(BaseModel):
@@ -61,6 +96,13 @@ class Runtime(TypedDict):
     tokens: int
     active_workers: int
     errors_5xx: int
+
+
+@dataclass(frozen=True)
+class PlanAuthorization:
+    usage_key: str
+    max_executions: int
+    expires_at: datetime
 
 
 class InvalidInput(ValueError):
@@ -76,18 +118,29 @@ class Bucket(BaseModel):
     rate: int = Field(ge=0)
     active_workers: int = Field(ge=0)
     errors_5xx: int = Field(ge=0)
+    plan_uses: dict[str, int] = Field(default_factory=dict, max_length=1024)
+
+    @field_validator("plan_uses")
+    @classmethod
+    def valid_plan_uses(cls, value: dict[str, int]) -> dict[str, int]:
+        if any(re.fullmatch(r"[0-9a-f]{64}", key) is None or type(count) is not int or count < 1
+               for key, count in value.items()):
+            raise ValueError("invalid plan execution accounting")
+        return value
 
 
 class AuthorityChecks:
-    """Bound both active state HTTP calls and submitted jobs within this app."""
+    """Bound both active-plan HTTP calls and submitted jobs within this app."""
 
     def __init__(self, executor: ThreadPoolExecutor, workers: int) -> None:
         self.executor = executor
         self.slots = BoundedSemaphore(workers)
 
     @contextmanager
-    def pending(self, check: Callable[[], Decision | None]) -> Iterator[Future[Decision | None]]:
-        def fail_closed() -> Decision | None:
+    def pending(
+        self, check: Callable[[], Decision | PlanAuthorization | None],
+    ) -> Iterator[Future[Decision | PlanAuthorization | None]]:
+        def fail_closed() -> Decision | PlanAuthorization | None:
             try:
                 return check()
             except Exception:
@@ -162,7 +215,9 @@ class AccountStore:
             raise InvalidInput("inconsistent worker count")
         if bucket.credit > bucket.rate * 1_000_000:
             raise InvalidInput("invalid bucket credit")
-        if bucket.rate == 0 and (bucket.at_us or bucket.active_workers or bucket.errors_5xx):
+        if bucket.rate == 0 and (
+            bucket.at_us or bucket.active_workers or bucket.errors_5xx or bucket.plan_uses
+        ):
             raise InvalidInput("invalid initial bucket")
         return raw, bucket
 
@@ -226,8 +281,9 @@ class AccountStore:
     def reserve(
         self, engagement_id: str, capacity: int, judge: Callable[[Runtime], Decision],
         *, authority: AuthorityChecks | None = None,
-        state_check: Callable[[], Decision | None] | None = None,
+        state_check: Callable[[], Decision | PlanAuthorization | None] | None = None,
         allow_recheck: Callable[[Runtime, Decision], Decision] | None = None,
+        plan_clock: Callable[[], datetime] | None = None,
     ) -> tuple[Decision, str | None]:
         if (authority is None) != (state_check is None):
             raise InvalidInput("incomplete authority configuration")
@@ -248,18 +304,41 @@ class AccountStore:
                 runtime = Runtime(tokens=credit // 1_000_000, active_workers=bucket.active_workers,
                                   errors_5xx=bucket.errors_5xx)
                 decision = judge(runtime)
+                plan: PlanAuthorization | None = None
                 if pending is not None:
-                    denied = pending.result()
-                    if denied is not None:
-                        return denied, None
+                    authority_result = pending.result()
+                    if isinstance(authority_result, Decision):
+                        return authority_result, None
+                    plan = authority_result
+                if plan is not None:
+                    if plan_clock is None:
+                        raise InvalidInput("missing plan clock")
+                    uses = bucket.plan_uses.get(plan.usage_key, 0)
+                    if uses >= plan.max_executions:
+                        return Decision(reason="PLAN_LIMIT_DENIED"), None
+                    if plan.usage_key not in bucket.plan_uses and len(bucket.plan_uses) >= 1024:
+                        return Decision(reason="PLAN_ACCOUNTING_EXHAUSTED"), None
                 if decision.allow and allow_recheck is not None:
                     decision = allow_recheck(runtime, decision)
                 if not decision.allow:
                     return decision, None
                 if credit < 1_000_000:
                     return Decision(reason="RATE_DENIED"), None
-                updated = Bucket(credit=credit - 1_000_000, at_us=now, rate=capacity,
-                                 active_workers=bucket.active_workers + 1, errors_5xx=bucket.errors_5xx)
+                if plan is not None:
+                    assert plan_clock is not None
+                    plan_now = plan_clock()
+                    if plan_now.utcoffset() is None:
+                        return Decision(reason="CLOCK_UNAVAILABLE"), None
+                    if plan_now.astimezone(timezone.utc) >= plan.expires_at.astimezone(timezone.utc):
+                        return Decision(reason="PLAN_EXPIRED"), None
+                plan_uses = dict(bucket.plan_uses)
+                if plan is not None:
+                    plan_uses[plan.usage_key] = plan_uses.get(plan.usage_key, 0) + 1
+                updated = Bucket(
+                    credit=credit - 1_000_000, at_us=now, rate=capacity,
+                    active_workers=bucket.active_workers + 1, errors_5xx=bucket.errors_5xx,
+                    plan_uses=plan_uses,
+                )
                 receipt = str(uuid4())
                 # Compare the exact snapshot evaluated by Rego. A competing change
                 # requires a new decision before any counters are written.
@@ -492,7 +571,7 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
                 now: datetime, runtime: Runtime) -> Decision:
     if now.utcoffset() is None:
         return Decision(reason="CLOCK_UNAVAILABLE")
-    payload = {"manifest": manifest, "request": request.model_dump(),
+    payload = {"manifest": manifest, "request": request.model_dump(mode="json"),
                "now": now.astimezone(timezone.utc).isoformat(), "runtime": runtime}
     try:
         answer = opa.post("/v1/data/redops", json={"input": payload})
@@ -512,20 +591,46 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
     return Decision(allow=True, reason="ALLOWED")
 
 
-def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | None:
+def check_plan(
+    orchestrator: httpx.Client, engagement_id: str, request: HttpRequest,
+) -> Decision | PlanAuthorization:
+    """Bind a live canonical request to M2's unchanged active plan."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
         return Decision(reason="INVALID_ENGAGEMENT_ID")
     try:
-        answer = orchestrator.get(f"/engagements/{engagement_id}/state")
+        answer = orchestrator.get(f"/engagements/{engagement_id}/active-plan")
+        if answer.status_code == 409:
+            return Decision(reason="STATE_DENIED")
+        if answer.status_code in (403, 422):
+            return Decision(reason="PLAN_INVALID")
         answer.raise_for_status()
-        state = strict_json(answer.content)
-    except (httpx.HTTPError, ValueError):
+        strict_json(answer.content)
+        active = ActivePlanResponse.model_validate_json(answer.content, strict=True)
+    except (httpx.HTTPError, ValueError, ValidationError):
         return Decision(reason="STATE_UNAVAILABLE")
-    # This API evaluates client-target traffic. Active validation requires
-    # human approval in M2. A missing or unrecognized state denies admission.
-    if state != {"state": EngagementState.CONTROLLED_VALIDATION}:
-        return Decision(reason="STATE_DENIED")
-    return None
+    plan = active.plan
+    if str(request.approved_plan_id) != plan.id or request.approved_plan_hash != active.approved_plan_hash:
+        return Decision(reason="PLAN_BINDING_MISMATCH")
+    action = plan.approved_action
+    if action is None or plan.action_digest is None:
+        return Decision(reason="PLAN_INVALID")
+    if (
+        request.scheme != action.scheme
+        or request.authority != action.authority
+        or request.method != action.method
+        or request.path_and_query != action.path_and_query
+        or request.headers != action.headers
+        or request.body_sha256 != action.body_sha256
+    ):
+        return Decision(reason="PLAN_MISMATCH")
+    # The nonce, not mutable row metadata or signatures, owns replay accounting.
+    # Re-signing or re-entering the same plan cannot reset its consumed uses.
+    usage_material = f"{plan.engagement_id}\0{action.nonce}".encode("utf-8")
+    return PlanAuthorization(
+        usage_key=hashlib.sha256(usage_material).hexdigest(),
+        max_executions=action.max_executions,
+        expires_at=action.expires_at,
+    )
 
 
 def create_app(
@@ -653,8 +758,11 @@ def create_app(
             decision, reservation = store.reserve(
                 manifest.engagement_id, manifest.traffic_constraints.max_requests_per_second, judge,
                 authority=services.authority,
-                state_check=lambda: check_state(services.orchestrator, manifest.engagement_id),
+                state_check=lambda: check_plan(
+                    services.orchestrator, manifest.engagement_id, evaluation.request,
+                ),
                 allow_recheck=recheck_window,
+                plan_clock=utc_now,
             )
         except (RedisError, ValueError):
             return Decision(reason="ACCOUNTING_UNAVAILABLE")

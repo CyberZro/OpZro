@@ -3,16 +3,17 @@
 from .events import AuditEvent, RecordedAuditEvent, TransitionEvent
 from .findings import AssetEdge, AssetNode, AttackChain, Finding
 from .ledger import LedgerRecord
-from .plans import ValidationPlan
+from .plans import ApprovedAction, ApprovedHeader, ValidationPlan
 from .roe import Engagement, RoeManifest
 from .tasks import WorkflowTask
 
 Contract = (
     Engagement | RoeManifest | TransitionEvent | AuditEvent | RecordedAuditEvent | LedgerRecord | AssetNode | AssetEdge
-    | AttackChain | Finding | WorkflowTask | ValidationPlan
+    | AttackChain | Finding | WorkflowTask | ValidationPlan | ApprovedAction | ApprovedHeader
 )
 
 __all__ = [
     "AssetEdge", "AssetNode", "AttackChain", "AuditEvent", "Contract", "Engagement", "Finding",
-    "LedgerRecord", "RecordedAuditEvent", "RoeManifest", "TransitionEvent", "ValidationPlan", "WorkflowTask",
+    "ApprovedAction", "ApprovedHeader", "LedgerRecord", "RecordedAuditEvent", "RoeManifest",
+    "TransitionEvent", "ValidationPlan", "WorkflowTask",
 ]
