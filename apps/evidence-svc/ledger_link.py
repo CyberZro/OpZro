@@ -13,6 +13,13 @@ import psycopg
 from store import ArtifactStore
 
 
+# ADR-0013 authenticates scoped-proxy audit writes at M2. M7 treats the
+# resulting immutable event as authority and keeps SQLite as a projection only.
+FINDING_EVIDENCE_EVENT = "FINDING_EVIDENCE_LINKED"
+FINDING_EVIDENCE_PURPOSE = "FINDING_VALIDATION"
+CAPTURE_EVENT_TYPES = ("PROXY_REQUEST_COMPLETED", "PROXY_REQUEST_INCOMPLETE")
+
+
 class MissingEvidence(LookupError):
     """The three references do not identify an intact, same-engagement link."""
 
@@ -68,26 +75,80 @@ class LinkIndex:
             raise MissingEvidence("Invalid evidence reference")
         with psycopg.connect(self._database_url) as conn:
             conn.read_only = True
-            # record_hash is not UNIQUE in MS0. Do not guess which ledger row
-            # the caller meant, even when only one owner contains this finding.
-            rows = conn.execute(
-                """SELECT l.engagement_id, EXISTS (
-                           SELECT 1 FROM findings f WHERE f.engagement_id = l.engagement_id AND f.id = %s
-                       )
-                   FROM immutable_audit_log l
-                   WHERE l.record_hash = %s AND (%s::uuid IS NULL OR l.engagement_id = %s)
-                   LIMIT 2""",
-                (finding_id, record_hash, engagement_id, engagement_id),
-            ).fetchall()
-        if len(rows) != 1 or not rows[0][1] or not self._store.verified(sha256):
+            matches = {
+                owner for owner, bound_finding, digest, selected_hash in self._ledger_associations(
+                    conn, [record_hash], engagement_id,
+                )
+                if bound_finding == finding_id and digest == sha256 and selected_hash == record_hash
+            }
+        if len(matches) != 1 or not self._store.verified(sha256):
             raise MissingEvidence("Finding, ledger record and artifact do not form a valid link")
+        owner = matches.pop()
         with closing(self._open_index()) as db, db:
             db.execute(
                 """INSERT INTO evidence_links (engagement_id, finding_id, sha256, record_hash)
                    VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (str(rows[0][0]), finding_id, sha256, record_hash),
+                (str(owner), finding_id, sha256, record_hash),
             )
-        return UUID(str(rows[0][0]))
+        return owner
+
+    @staticmethod
+    def _ledger_associations(
+        conn: psycopg.Connection[tuple[object, ...]], record_hashes: list[str],
+        engagement_id: UUID | None,
+    ) -> set[tuple[UUID, str, str, str]]:
+        """Return only uniquely recorded, authoritative finding-evidence associations."""
+        if not record_hashes:
+            return set()
+        rows = conn.execute(
+            """SELECT l.engagement_id,
+                      l.payload->'payload'->>'finding_id',
+                      l.payload->'payload'->>'evidence_sha256',
+                      l.record_hash
+               FROM immutable_audit_log l
+               JOIN findings f
+                 ON f.engagement_id = l.engagement_id
+                AND f.id = l.payload->'payload'->>'finding_id'
+               WHERE l.record_hash = ANY(%s::char(64)[])
+                 AND (%s::uuid IS NULL OR l.engagement_id = %s)
+                 AND l.payload->>'actor_kind' = 'SYSTEM'
+                 AND l.payload->>'actor_id' = 'scoped-proxy'
+                 AND l.payload->>'event_type' = %s
+                 AND l.payload->'payload'->>'engagement_id' = l.engagement_id::text
+                 AND l.payload->'payload'->>'evidence_purpose' = %s
+                 AND l.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+                 AND (
+                     SELECT count(*) FROM immutable_audit_log duplicate
+                     WHERE duplicate.record_hash = l.record_hash
+                 ) = 1
+                 AND (
+                     SELECT count(*) FROM immutable_audit_log capture_id
+                     WHERE capture_id.engagement_id = l.engagement_id
+                       AND capture_id.payload->>'event_id' =
+                           l.payload->'payload'->>'capture_event_id'
+                 ) = 1
+                 AND EXISTS (
+                     SELECT 1 FROM immutable_audit_log capture
+                     WHERE capture.engagement_id = l.engagement_id
+                       AND capture.payload->>'event_id' =
+                           l.payload->'payload'->>'capture_event_id'
+                       AND capture.seq_id < l.seq_id
+                       AND capture.payload->>'actor_kind' = 'SYSTEM'
+                       AND capture.payload->>'actor_id' = 'scoped-proxy'
+                       AND capture.payload->>'event_type' = ANY(%s::text[])
+                       AND capture.payload->'payload'->>'evidence_sha256' =
+                           l.payload->'payload'->>'evidence_sha256'
+                       AND capture.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+                 )""",
+            (
+                record_hashes, engagement_id, engagement_id, FINDING_EVIDENCE_EVENT,
+                FINDING_EVIDENCE_PURPOSE, list(CAPTURE_EVENT_TYPES),
+            ),
+        ).fetchall()
+        return {
+            (UUID(str(owner)), str(finding_id), str(digest), str(record_hash))
+            for owner, finding_id, digest, record_hash in rows
+        }
 
     def _candidates(self, finding_id: str, engagement_id: UUID | None) -> tuple[UUID | None, list[str]]:
         with psycopg.connect(self._database_url) as conn:
@@ -112,14 +173,11 @@ class LinkIndex:
             if not links:
                 return owner, []
             hashes = list({record_hash for _, record_hash in links})
-            rows = conn.execute(
-                """SELECT record_hash FROM immutable_audit_log
-                   WHERE engagement_id = %s AND record_hash = ANY(%s::char(64)[])
-                   GROUP BY record_hash HAVING count(*) = 1""",
-                (owner, hashes),
-            ).fetchall()
-            live = {row[0] for row in rows}
-        return owner, sorted({digest for digest, record_hash in links if record_hash in live})
+            live = self._ledger_associations(conn, hashes, UUID(str(owner)))
+        return owner, sorted({
+            digest for digest, record_hash in links
+            if (UUID(str(owner)), finding_id, digest, record_hash) in live
+        })
 
     def artifacts_with_owner(
         self, finding_id: str, engagement_id: UUID | None = None,
@@ -159,16 +217,9 @@ class LinkIndex:
                 ).fetchall()
             if not links:
                 return False
-            finding_ids = list({finding_id for finding_id, _ in links})
             record_hashes = list({record_hash for _, record_hash in links})
-            rows = conn.execute(
-                """SELECT f.id, l.record_hash
-                   FROM findings f
-                   JOIN immutable_audit_log l ON l.engagement_id = f.engagement_id
-                   WHERE f.engagement_id = %s
-                     AND f.id = ANY(%s::text[])
-                     AND l.record_hash = ANY(%s::char(64)[])
-                   GROUP BY f.id, l.record_hash HAVING count(*) = 1""",
-                (engagement_id, finding_ids, record_hashes),
-            ).fetchall()
-        return bool(set(links).intersection(rows))
+            live = self._ledger_associations(conn, record_hashes, engagement_id)
+        return any(
+            (engagement_id, finding_id, sha256, record_hash) in live
+            for finding_id, record_hash in links
+        )

@@ -121,7 +121,7 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
 
     @app.post("/link")
     def link(body: Link, resources: Resources) -> Artifact:
-        """Link an artifact to a ledger record and a finding in that record's engagement."""
+        """Project an authorized FINDING_EVIDENCE_LINKED ledger association into M7."""
         owner = resources.links.link(body.finding_id, body.sha256, body.record_hash, body.engagement_id)
         return artifact(body.sha256, owner)
 

@@ -82,7 +82,9 @@ def test_invalid_link_values_return_422_without_echoing_input(client: TestClient
 def test_link_and_verify_never_promote_finding(
     client: TestClient, migrated_database: str, tmp_path: Path
 ) -> None:
-    seed = seed_ledger(migrated_database)
+    raw = HAR.read_bytes()
+    reference = artifact_reference(raw)
+    seed = seed_ledger(migrated_database, evidence_sha256=reference["sha256"])
     finding_url = f"/findings/{seed.finding_id}"
     scope = {"engagement_id": str(seed.engagement_id)}
     original = status(migrated_database, seed.engagement_id, seed.finding_id)
@@ -93,12 +95,10 @@ def test_link_and_verify_never_promote_finding(
     assert before.status_code == 200 and before.json() == {"ok": False}
     assert status(migrated_database, seed.engagement_id, seed.finding_id) == original
 
-    raw = HAR.read_bytes()
-    reference = artifact_reference(raw)
     scoped_reference = scoped_artifact_reference(raw, seed.engagement_id)
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
     link = {"finding_id": seed.finding_id, "sha256": reference["sha256"],
-            "record_hash": seed.transition_hash}
+            "record_hash": seed.audit_hash}
     for _ in range(2):
         response = client.post("/link", json=link)
         assert response.status_code == 200, response.text
@@ -119,10 +119,10 @@ def test_link_and_verify_never_promote_finding(
 def test_unknown_and_cross_engagement_references_create_no_link(
     client: TestClient, migrated_database: str,
 ) -> None:
-    seed = seed_ledger(migrated_database, "F-local")
-    foreign = seed_ledger(migrated_database, "F-other")
     raw = HAR.read_bytes()
     digest = artifact_reference(raw)["sha256"]
+    seed = seed_ledger(migrated_database, "F-local", evidence_sha256=digest)
+    foreign = seed_ledger(migrated_database, "F-other", evidence_sha256=digest)
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
     valid = {"finding_id": seed.finding_id, "engagement_id": str(seed.engagement_id),
              "sha256": digest, "record_hash": seed.audit_hash}
@@ -143,10 +143,10 @@ def test_unknown_and_cross_engagement_references_create_no_link(
 def test_record_hash_scopes_link_and_ambiguous_finding_reads_require_scope(
     client: TestClient, migrated_database: str,
 ) -> None:
-    first = seed_ledger(migrated_database, "F-shared")
-    second = seed_ledger(migrated_database, "F-shared")
     raw = HAR.read_bytes()
     reference = artifact_reference(raw)
+    first = seed_ledger(migrated_database, "F-shared", evidence_sha256=reference["sha256"])
+    second = seed_ledger(migrated_database, "F-shared")
     assert client.put("/artifacts", content=raw, headers=OCTETS).status_code == 201
     link = {"finding_id": first.finding_id, "sha256": reference["sha256"],
             "record_hash": first.audit_hash}
