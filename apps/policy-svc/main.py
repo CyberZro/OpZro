@@ -57,6 +57,11 @@ class Decision(BaseModel):
     reason: str
 
 
+AuthorityResult = Decision | int | None
+KILLSWITCH_EPOCH_HEADER = "X-Killswitch-Epoch"
+POLICY_EPOCH_HEADER = "X-Policy-Killswitch-Epoch"
+
+
 class Runtime(TypedDict):
     tokens: int
     active_workers: int
@@ -86,8 +91,8 @@ class AuthorityChecks:
         self.slots = BoundedSemaphore(workers)
 
     @contextmanager
-    def pending(self, check: Callable[[], Decision | None]) -> Iterator[Future[Decision | None]]:
-        def fail_closed() -> Decision | None:
+    def pending(self, check: Callable[[], AuthorityResult]) -> Iterator[Future[AuthorityResult]]:
+        def fail_closed() -> AuthorityResult:
             try:
                 return check()
             except Exception:
@@ -129,6 +134,14 @@ class AccountStore:
         except ValueError:
             pass  # The frozen contract also supports opaque engagement identifiers.
         return "redops:policy:v1:" + engagement_id
+
+    @staticmethod
+    def _control_key(engagement_id: str) -> str:
+        try:
+            engagement_id = str(UUID(engagement_id))
+        except ValueError:
+            pass
+        return "redops:killswitch:v1:" + engagement_id
 
     def initialize(self, engagement_id: str) -> None:
         """Provision once without resetting live limits or outstanding work."""
@@ -223,19 +236,20 @@ class AccountStore:
             return result
         raise InvalidInput("invalid accounting response")
 
-    def reserve(
+    def _reserve(
         self, engagement_id: str, capacity: int, judge: Callable[[Runtime], Decision],
         *, authority: AuthorityChecks | None = None,
-        state_check: Callable[[], Decision | None] | None = None,
+        state_check: Callable[[], AuthorityResult] | None = None,
         allow_recheck: Callable[[Runtime, Decision], Decision] | None = None,
-    ) -> tuple[Decision, str | None]:
+    ) -> tuple[Decision, str | None, int | None]:
         if (authority is None) != (state_check is None):
             raise InvalidInput("incomplete authority configuration")
         key = self._key(engagement_id)
+        control_key = self._control_key(engagement_id)
         for _ in range(12):
             raw, bucket, now = self._admission_snapshot(key)
             if now < bucket.at_us:
-                return Decision(reason="CLOCK_UNAVAILABLE"), None
+                return Decision(reason="CLOCK_UNAVAILABLE"), None, None
             # Preserve authority freshness: start M2 only after validated Redis
             # accounting and its clock, then overlap M2 with OPA evaluation.
             context = authority.pending(state_check) if authority is not None and state_check is not None else nullcontext(None)
@@ -248,30 +262,67 @@ class AccountStore:
                 runtime = Runtime(tokens=credit // 1_000_000, active_workers=bucket.active_workers,
                                   errors_5xx=bucket.errors_5xx)
                 decision = judge(runtime)
+                epoch: int | None = None
                 if pending is not None:
-                    denied = pending.result()
-                    if denied is not None:
-                        return denied, None
+                    authority_result = pending.result()
+                    if isinstance(authority_result, Decision):
+                        return authority_result, None, None
+                    # None preserves direct trusted callers that predate epochs;
+                    # production M2 supplies a validated integer on every allow.
+                    epoch = 0 if authority_result is None else authority_result
+                    if type(epoch) is not int or not 0 <= epoch <= 2**63 - 1:
+                        raise InvalidInput("invalid killswitch epoch")
                 if decision.allow and allow_recheck is not None:
                     decision = allow_recheck(runtime, decision)
                 if not decision.allow:
-                    return decision, None
+                    return decision, None, None
                 if credit < 1_000_000:
-                    return Decision(reason="RATE_DENIED"), None
+                    return Decision(reason="RATE_DENIED"), None, None
                 updated = Bucket(credit=credit - 1_000_000, at_us=now, rate=capacity,
                                  active_workers=bucket.active_workers + 1, errors_5xx=bucket.errors_5xx)
                 receipt = str(uuid4())
                 # Compare the exact snapshot evaluated by Rego. A competing change
                 # requires a new decision before any counters are written.
                 stored = self._update(
+                    "local control = redis.call('GET', ARGV[4]) "
+                    "if ARGV[5] ~= '' then "
+                    "local expected = ARGV[5] .. ':0' "
+                    "if not (ARGV[5] == '0' and not control) and control ~= expected then "
+                    "return 'stopped' end end "
                     "if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1] then return 'retry' end "
                     "if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then return 'retry' end "
                     "redis.call('HSET', KEYS[1], 'state', ARGV[2], ARGV[3], '1') return 'ok'",
-                    key, raw, updated.model_dump_json(), receipt,
+                    key, raw, updated.model_dump_json(), receipt, control_key,
+                    "" if epoch is None else str(epoch),
                 )
                 if stored == "ok":
-                    return decision, receipt
-        return Decision(reason="ACCOUNTING_BUSY"), None
+                    return decision, receipt, epoch
+                if stored == "stopped":
+                    return Decision(reason="STATE_CHANGED"), None, None
+        return Decision(reason="ACCOUNTING_BUSY"), None, None
+
+    def reserve(
+        self, engagement_id: str, capacity: int, judge: Callable[[Runtime], Decision],
+        *, authority: AuthorityChecks | None = None,
+        state_check: Callable[[], AuthorityResult] | None = None,
+        allow_recheck: Callable[[Runtime, Decision], Decision] | None = None,
+    ) -> tuple[Decision, str | None]:
+        decision, receipt, _ = self._reserve(
+            engagement_id, capacity, judge, authority=authority, state_check=state_check,
+            allow_recheck=allow_recheck,
+        )
+        return decision, receipt
+
+    def reserve_authorized(
+        self, engagement_id: str, capacity: int, judge: Callable[[Runtime], Decision],
+        *, authority: AuthorityChecks,
+        state_check: Callable[[], AuthorityResult],
+        allow_recheck: Callable[[Runtime, Decision], Decision] | None = None,
+    ) -> tuple[Decision, str | None, int | None]:
+        return self._reserve(
+            engagement_id, capacity, judge, authority=authority, state_check=state_check,
+            allow_recheck=allow_recheck,
+        )
 
     def complete(self, engagement_id: str, reservation_id: str, status_code: int) -> bool:
         """Record a final observed HTTP status once. Duplicate completions return false."""
@@ -512,7 +563,7 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
     return Decision(allow=True, reason="ALLOWED")
 
 
-def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | None:
+def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | int:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
         return Decision(reason="INVALID_ENGAGEMENT_ID")
     try:
@@ -525,7 +576,13 @@ def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | No
     # human approval in M2. A missing or unrecognized state denies admission.
     if state != {"state": EngagementState.CONTROLLED_VALIDATION}:
         return Decision(reason="STATE_DENIED")
-    return None
+    epochs = answer.headers.get_list(KILLSWITCH_EPOCH_HEADER)
+    if len(epochs) != 1 or re.fullmatch(r"0|[1-9][0-9]{0,18}", epochs[0]) is None:
+        return Decision(reason="STATE_UNAVAILABLE")
+    epoch = int(epochs[0])
+    if epoch > 2**63 - 1:
+        return Decision(reason="STATE_UNAVAILABLE")
+    return epoch
 
 
 def create_app(
@@ -650,7 +707,7 @@ def create_app(
 
         store: AccountStore = services.accounting
         try:
-            decision, reservation = store.reserve(
+            decision, reservation, epoch = store.reserve_authorized(
                 manifest.engagement_id, manifest.traffic_constraints.max_requests_per_second, judge,
                 authority=services.authority,
                 state_check=lambda: check_state(services.orchestrator, manifest.engagement_id),
@@ -659,7 +716,9 @@ def create_app(
         except (RedisError, ValueError):
             return Decision(reason="ACCOUNTING_UNAVAILABLE")
         if reservation is not None:
+            assert epoch is not None
             response.headers["X-Policy-Reservation"] = reservation
+            response.headers[POLICY_EPOCH_HEADER] = str(epoch)
         return decision
 
     return app

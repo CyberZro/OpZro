@@ -106,6 +106,9 @@ struct Observed {
     origin_status: Option<u16>,
     evidence_status: Option<u16>,
     audit_status: Option<u16>,
+    control_state: String,
+    killswitch_epoch: u64,
+    halt_after_reservation: bool,
     stop_sender: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
     stall_origin: bool,
     origin_closed: bool,
@@ -123,12 +126,18 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
-                    "state" if wire.line.contains("/state ") => (
-                        200,
-                        json!({"state":"CONTROLLED_VALIDATION"})
-                            .to_string()
-                            .into_bytes(),
-                    ),
+                    "state" if wire.line.contains("/state ") => {
+                        headers.push((
+                            "X-Killswitch-Epoch",
+                            state.killswitch_epoch.to_string(),
+                        ));
+                        (
+                            200,
+                            json!({"state":state.control_state.clone()})
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    }
                     "state" => {
                         assert!(wire.line.contains("/audit-events "));
                         assert_eq!(
@@ -157,6 +166,14 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                         let active = state.receipts.len();
                         state.bucket["active_workers"] = json!(active);
                         headers.push(("X-Policy-Reservation", receipt));
+                        headers.push((
+                            "X-Policy-Killswitch-Epoch",
+                            state.killswitch_epoch.to_string(),
+                        ));
+                        if state.halt_after_reservation {
+                            state.control_state = "HALTED_KILLSWITCH".into();
+                            state.killswitch_epoch += 1;
+                        }
                         (200, br#"{"allow":true,"reason":"ALLOWED"}"#.to_vec())
                     }
                     "evidence" => {
@@ -316,6 +333,7 @@ impl Fixture {
     async fn start(tls_name: Option<&str>, trust_origin: bool) -> Self {
         let seen = Arc::new(Mutex::new(Observed {
             bucket: json!({"credit":1000000,"at_us":1,"rate":10,"active_workers":0,"errors_5xx":0}),
+            control_state: "CONTROLLED_VALIDATION".into(),
             ..Observed::default()
         }));
         let root = std::env::temp_dir().join(format!("redops-forwarding-{}", Uuid::new_v4()));
@@ -681,6 +699,29 @@ async fn evidence_or_audit_failure_with_final_origin_status_still_settles_exactl
             assert_eq!(state.bucket["errors_5xx"], 1, "proxy-generated error changed origin accounting");
             assert_eq!(state.origins.len(), 1);
         }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn committed_halt_after_policy_allow_cancels_before_origin_connection() {
+    timeout(LIMIT, async {
+        let fixture = Fixture::start(None, false).await;
+        fixture.seen.lock().unwrap().halt_after_reservation = true;
+        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+        stream.write_all(format!("GET http://{}/halt-race HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",fixture.origin,fixture.origin).as_bytes()).await.unwrap();
+        let response = read_wire(&mut BufReader::new(stream)).await;
+        assert!(response.line.contains("412"), "{response:?}");
+        loop {
+            if fixture.seen.lock().unwrap().receipts.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let state = fixture.seen.lock().unwrap();
+        assert_eq!(state.origin_connections, 0, "durable halt reached the origin");
+        assert!(state.receipts.is_empty(), "cancelled reservation retained a worker");
+        assert_eq!(state.bucket["active_workers"], 0);
+        assert_eq!(state.bucket["errors_5xx"], 0, "cancellation invented an origin status");
     }).await.unwrap();
 }
 

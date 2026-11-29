@@ -33,6 +33,30 @@ def get_state(conn: Connection, engagement_id: UUID) -> EngagementState:
     return EngagementState(row[0])
 
 
+def get_killswitch_control(
+    conn: Connection, engagement_id: UUID,
+) -> tuple[EngagementState, int]:
+    """Return state plus the latest durable halt/reset ledger sequence.
+
+    The transition row is the transactional outbox: it commits under the same
+    engagement lock as current_state and can always rebuild the Redis latch.
+    """
+    row = conn.execute(
+        """SELECT e.current_state, COALESCE(MAX(l.seq_id) FILTER (
+                       WHERE l.payload->>'to_state' = 'HALTED_KILLSWITCH'
+                          OR l.payload->>'from_state' = 'HALTED_KILLSWITCH'
+                   ), 0)
+           FROM engagements AS e
+           LEFT JOIN immutable_audit_log AS l ON l.engagement_id = e.id
+           WHERE e.id = %s
+           GROUP BY e.id, e.current_state""",
+        (engagement_id,),
+    ).fetchone()
+    if row is None:
+        raise EngagementNotFound(engagement_id)
+    return EngagementState(row[0]), int(row[1])
+
+
 def read_ledger(conn: Connection, engagement_id: UUID, since: int) -> list[LedgerRecord]:
     get_state(conn, engagement_id)
     rows = conn.execute(

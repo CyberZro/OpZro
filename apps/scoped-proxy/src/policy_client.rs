@@ -34,6 +34,24 @@ pub enum EvaluationError {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub id: Uuid,
+    pub killswitch_epoch: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ControlState {
+    state: String,
+    pub killswitch_epoch: u64,
+}
+
+impl ControlState {
+    pub fn halted(&self) -> bool {
+        self.state == "HALTED_KILLSWITCH"
+    }
+}
+
 /// These fields refer to the exact raw manifest whose digest selects M3's
 /// provisioned file. The caller supplies only its assessment ID.
 pub struct BoundManifest {
@@ -380,6 +398,65 @@ impl PolicyClient {
         }
     }
 
+    /// Read the durable M2 state together with its halt/reset ledger epoch.
+    /// Missing, duplicated, or malformed epoch metadata cannot authorize egress.
+    pub async fn control_state(&self, id: Uuid) -> Result<ControlState, StateError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StateResponse {
+            state: String,
+        }
+        let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/state"));
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| StateError::Unavailable)?;
+        if response.status() != StatusCode::OK {
+            return Err(StateError::Unavailable);
+        }
+        let mut epochs = response.headers().get_all("X-Killswitch-Epoch").iter();
+        let epoch = epochs
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value <= i64::MAX as u64);
+        if epochs.next().is_some() {
+            return Err(StateError::Unavailable);
+        }
+        let state: StateResponse = read_json(response).await.ok_or(StateError::Unavailable)?;
+        match state.state.as_str() {
+            "INIT_SCOPING"
+            | "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
+            | "CONTROLLED_VALIDATION"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION"
+            | "COMPLETED_ARCHIVED"
+            | "HALTED_KILLSWITCH" => Ok(ControlState {
+                state: state.state,
+                killswitch_epoch: epoch.ok_or(StateError::Unavailable)?,
+            }),
+            _ => Err(StateError::Unavailable),
+        }
+    }
+
+    /// Confirm that M3's exact reservation epoch is still active immediately
+    /// before M4 starts origin work.
+    pub async fn check_epoch(&self, id: Uuid, expected: u64) -> Result<(), StateError> {
+        let control = self.control_state(id).await?;
+        if control.state == "CONTROLLED_VALIDATION" && control.killswitch_epoch == expected {
+            Ok(())
+        } else {
+            Err(StateError::PreconditionFailed)
+        }
+    }
+
     /// M2 records the durable stop and publishes to Redis after commit.
     /// The operation is idempotent, including a retry after publication fails.
     pub async fn halt(&self, id: Uuid) -> Result<(), StateError> {
@@ -414,13 +491,13 @@ impl PolicyClient {
         }
     }
 
-    /// The returned UUID belongs to exactly one admission. Do not retry this
-    /// operation on timeout or use it to probe policy availability.
+    /// The returned receipt and epoch belong to exactly one admission. Do not
+    /// retry this operation on timeout or use it to probe policy availability.
     pub async fn evaluate(
         &self,
         manifest: &BoundManifest,
         request: &PolicyRequest<'_>,
-    ) -> Result<Uuid, EvaluationError> {
+    ) -> Result<Reservation, EvaluationError> {
         #[derive(Serialize)]
         struct Evaluation<'a> {
             manifest_hash: &'a str,
@@ -454,6 +531,16 @@ impl PolicyClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| Uuid::parse_str(v).ok());
         let duplicate = receipts.next().is_some();
+        let mut epochs = response
+            .headers()
+            .get_all("X-Policy-Killswitch-Epoch")
+            .iter();
+        let epoch = epochs
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value <= i64::MAX as u64);
+        let duplicate_epoch = epochs.next().is_some();
         let decision: Decision = read_json(response)
             .await
             .ok_or(EvaluationError::Unavailable)?;
@@ -474,9 +561,12 @@ impl PolicyClient {
             }
             return Err(EvaluationError::Denied(decision.reason));
         }
-        if status != StatusCode::OK || duplicate {
+        if status != StatusCode::OK || duplicate || duplicate_epoch {
             return Err(EvaluationError::Unavailable);
         }
-        receipt.ok_or(EvaluationError::Unavailable)
+        Ok(Reservation {
+            id: receipt.ok_or(EvaluationError::Unavailable)?,
+            killswitch_epoch: epoch.ok_or(EvaluationError::Unavailable)?,
+        })
     }
 }

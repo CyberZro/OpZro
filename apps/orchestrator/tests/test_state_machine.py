@@ -15,6 +15,7 @@ from contracts.events import ActorType, Ed25519Signature, EngagementState, Trans
 from contracts.ledger import LedgerRecord
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
+from redis import Redis
 
 from ledger import GENESIS_HASH, get_state, hash_record, read_ledger, record_review_transition
 from main import create_app
@@ -597,6 +598,10 @@ def test_manual_reset_requires_signed_human_and_extends_real_stop(urls: tuple[st
         assert records[:-1] == before
         assert records[-1].prev_record_hash == stop.record_hash
         assert records[-1].record_hash == response.json()["ledger_hash"]
+        state = client.get(f"/engagements/{engagement}/state")
+        assert state.headers["X-Killswitch-Epoch"] == str(records[-1].seq_id)
+        with Redis.from_url(redis, decode_responses=True) as control:
+            assert control.get(f"redops:killswitch:v1:{engagement}") == f"{records[-1].seq_id}:0"
 
 
 def test_new_transition_rolls_back_when_journal_insert_fails(urls: tuple[str, str]) -> None:

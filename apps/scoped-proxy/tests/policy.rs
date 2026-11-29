@@ -9,7 +9,9 @@ use hyper::{
     Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use policy_client::{BoundManifest, EvaluationError, PolicyClient, PolicyRequest, StateError};
+use policy_client::{
+    BoundManifest, EvaluationError, PolicyClient, PolicyRequest, Reservation, StateError,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
@@ -79,7 +81,9 @@ async fn service(
             let tx = tx.clone();
             let mut response = Response::builder()
                 .status(status)
-                .header("content-type", "application/json");
+                .header("content-type", "application/json")
+                .header("X-Killswitch-Epoch", "0")
+                .header("X-Policy-Killswitch-Epoch", "0");
             for receipt in &receipts {
                 response = response.header("X-Policy-Reservation", receipt);
             }
@@ -136,7 +140,10 @@ async fn sends_exact_evaluation_and_returns_reservation() {
     assert_eq!(bound.breaker_threshold().get(), 5);
     assert_eq!(
         client.evaluate(&bound, &request()).await,
-        Ok(Uuid::parse_str(RECEIPT).unwrap())
+        Ok(Reservation {
+            id: Uuid::parse_str(RECEIPT).unwrap(),
+            killswitch_epoch: 0,
+        })
     );
     let call = calls.recv().await.unwrap();
     assert_eq!(call.method, hyper::Method::POST);
@@ -270,6 +277,22 @@ async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
             Err(expected)
         );
     }
+}
+
+#[tokio::test]
+async fn final_epoch_check_rejects_changed_control() {
+    let (origin, mut calls) = service(
+        StatusCode::OK,
+        json!({"state":"CONTROLLED_VALIDATION"}).to_string(),
+        &[],
+    )
+    .await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    assert_eq!(
+        client.check_epoch(Uuid::parse_str(ID).unwrap(), 1).await,
+        Err(StateError::PreconditionFailed)
+    );
+    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/state"));
 }
 
 #[tokio::test]

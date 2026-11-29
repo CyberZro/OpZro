@@ -173,14 +173,17 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body, drop_ack, hold) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
-                    "state" if wire.line.contains("/state ") => (
-                        200,
-                        json!({"state":"CONTROLLED_VALIDATION"})
-                            .to_string()
-                            .into_bytes(),
-                        false,
-                        false,
-                    ),
+                    "state" if wire.line.contains("/state ") => {
+                        headers.push(("X-Killswitch-Epoch", "0".into()));
+                        (
+                            200,
+                            json!({"state":"CONTROLLED_VALIDATION"})
+                                .to_string()
+                                .into_bytes(),
+                            false,
+                            false,
+                        )
+                    }
                     "state" => {
                         assert!(wire.line.contains("/audit-events "));
                         assert_eq!(
@@ -246,6 +249,7 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
                         headers.push(("X-Policy-Reservation", receipt));
+                        headers.push(("X-Policy-Killswitch-Epoch", "0".into()));
                         (
                             200,
                             br#"{"allow":true,"reason":"ALLOWED"}"#.to_vec(),

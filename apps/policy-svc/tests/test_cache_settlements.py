@@ -145,7 +145,9 @@ def test_cache_scope_denials_only_and_fresh_state_and_redis(sandbox: Sandbox, mo
     def state_request(_: httpx.Request) -> httpx.Response:
         nonlocal checks
         checks += 1
-        return httpx.Response(200, json={"state": state})
+        return httpx.Response(
+            200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
+        )
 
     monkeypatch.setattr(main, "check_rules", counted)
     with sandbox.service(state=state_request) as client:
@@ -196,7 +198,10 @@ def test_cached_manifest_cannot_widen_nanosecond_window(sandbox: Sandbox) -> Non
     now = NOW
     app = create_app(manifest_dir=sandbox.directory, orchestrator_url="http://m2.invalid", opa_url=sandbox.opa,
                      redis_url=sandbox.redis_url, clock=lambda: now,
-                     transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"})))
+                     transport=httpx.MockTransport(lambda _: httpx.Response(
+                         200, json={"state": "CONTROLLED_VALIDATION"},
+                         headers={"X-Killswitch-Epoch": "0"},
+                     )))
     with TestClient(app) as client:
         accepted = client.post("/evaluate", json=envelope(digest))
         decision(accepted, True)
@@ -537,6 +542,29 @@ def test_every_cas_retry_rechecks_authority_and_halt_cannot_commit(sandbox: Sand
     assert sandbox.store._read(sandbox.store._key(engagement))[1].active_workers == 0
 
 
+def test_reservation_cas_binds_durable_killswitch_epoch(sandbox: Sandbox) -> None:
+    engagement, _ = sandbox.provision()
+    control = sandbox.store._control_key(engagement)
+    sandbox.store.redis.set(control, "41:1")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            authority = main.AuthorityChecks(executor, workers=1)
+            denied, receipt = sandbox.store.reserve(
+                engagement, 2, lambda _: Decision(allow=True, reason="ALLOWED"),
+                authority=authority, state_check=lambda: 40,
+            )
+            assert denied == Decision(reason="STATE_CHANGED") and receipt is None
+            sandbox.store.redis.set(control, "42:0")
+            allowed, receipt = sandbox.store.reserve(
+                engagement, 2, lambda _: Decision(allow=True, reason="ALLOWED"),
+                authority=authority, state_check=lambda: 42,
+            )
+        assert allowed.allow and receipt is not None
+        assert sandbox.store.complete(engagement, receipt, 200)
+    finally:
+        sandbox.store.redis.delete(control)
+
+
 def test_policy_failure_drains_pending_authority_before_return(sandbox: Sandbox) -> None:
     engagement, _ = sandbox.provision()
     started = Event()
@@ -681,7 +709,10 @@ def test_slow_authority_join_preserves_fresh_opa_window(
         nonlocal now
         assert first_policy_done.wait(5)
         now = datetime.fromisoformat(joined)
-        return httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"})
+        return httpx.Response(
+            200, json={"state": "CONTROLLED_VALIDATION"},
+            headers={"X-Killswitch-Epoch": "0"},
+        )
 
     monkeypatch.setattr(main, "check_rules", rules)
     app = create_app(manifest_dir=sandbox.directory, orchestrator_url="http://m2.invalid", opa_url=sandbox.opa,

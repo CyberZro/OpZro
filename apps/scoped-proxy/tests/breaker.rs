@@ -8,7 +8,7 @@ pub mod policy_client;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
-use breaker::{AccountingError, Breaker, complete_reservation};
+use breaker::{AccountingError, Breaker, cancel_reservation, complete_reservation};
 use mock_redis::{MockRedis, Subscription};
 use policy_client::PolicyClient;
 use serde_json::json;
@@ -384,6 +384,27 @@ async fn malformed_accounting_and_invalid_status_never_consume_receipts() {
         });
         assert_eq!(result, Err(AccountingError::InvalidState));
     }
+}
+
+#[tokio::test]
+async fn changed_epoch_cancellation_releases_worker_without_fabricating_status() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let client =
+        redis::Client::open(format!("redis://{}/", listener.local_addr().unwrap())).unwrap();
+    let id = Uuid::from_u128(31);
+    let receipt = Uuid::from_u128(32);
+    let raw = r#"{"credit":1000000,"at_us":1,"rate":2,"active_workers":1,"errors_5xx":7}"#;
+    let (result, ()) = tokio::join!(cancel_reservation(&client, id, receipt), async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        reply_snapshot(&mut conn, id, raw, 1).await;
+        let cas = redis_eval(&mut conn).await;
+        let updated: serde_json::Value = serde_json::from_str(&cas[5]).unwrap();
+        assert_eq!(updated["active_workers"], 0);
+        assert_eq!(updated["errors_5xx"], 7);
+        assert_eq!(cas[6], receipt.to_string());
+        conn.get_mut().write_all(b"+ok\r\n").await.unwrap();
+    });
+    assert_eq!(result, Ok(()));
 }
 
 #[tokio::test]

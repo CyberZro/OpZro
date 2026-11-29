@@ -13,8 +13,11 @@ manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
 snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
-results must allow before the reservation CAS. State denial or failure takes
-precedence over the policy result, as before. An OPA query may therefore run
+results must allow before the reservation CAS. M2's response carries the latest
+durable halt/reset ledger epoch; the same Redis Lua operation that writes the
+reservation compares the mirrored active epoch. A changed or halted epoch
+therefore consumes no token or worker. State denial or failure takes precedence
+over the policy result, as before. An OPA query may therefore run
 during an eventual M2 denial;
 it accesses only the configured policy service and cannot authorize egress.
 Backwards accounting time and invalid accounting retain their earlier priority.
@@ -35,8 +38,9 @@ The app bounds state-check execution to eight workers and eight submitted jobs.
 Every return or error drains its own state-check future; no operation is left
 running after that request finishes. Authority task failures deny admission,
 and lifespan shutdown drains the executor before closing its HTTP clients.
-This overlaps independent I/O; it does not make M2 state and Redis reservation
-one distributed transaction or strengthen their existing in-flight ordering.
+This overlaps independent I/O. The epoch CAS closes changes already mirrored to
+Redis; M4 separately compares the reservation epoch with M2's durable state
+after reservation, covering a committed transition whose publication is delayed.
 
 The decision cache contains **only `SCOPE_DENIED`**, keyed by the exact manifest
 hash, method, host, IP, path and timestamp. It holds at most 2,048 entries for one

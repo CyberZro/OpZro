@@ -180,9 +180,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let breaker = Breaker::default();
     let transport =
         transport::Transport::from_environment(policy.clone(), breaker.clone(), redis.clone())?;
+    let engagements = transport.engagements();
     let subscriber = breaker.clone();
+    let subscriber_policy = policy.clone();
     tokio::spawn(async move {
-        if subscriber.listen(redis).await.is_err() {
+        if subscriber
+            .listen_reconciled(redis, &subscriber_policy, &engagements)
+            .await
+            .is_err()
+        {
             eprintln!("Killswitch subscription unavailable. Ingress will receive a denial.");
         }
     });
