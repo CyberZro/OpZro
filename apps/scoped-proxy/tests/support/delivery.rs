@@ -1,4 +1,7 @@
 //! Process-boundary delivery fixtures. All dependencies bind loopback sockets.
+#[path = "auth.rs"]
+mod proxy_auth;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -515,6 +518,10 @@ impl Fixture {
             .env("EVIDENCE_URL", format!("http://{}", addresses["evidence"]))
             .env("REDIS_URL", format!("redis://{}", addresses["redis"]))
             .env("M4_AUDIT_TOKEN", "delivery-fixture")
+            .env(
+                "SCOPED_PROXY_CLIENT_PUBLIC_KEYS",
+                proxy_auth::bindings(&[(ID, proxy_auth::CLIENT_SEED)]),
+            )
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_ORIGIN_CA_FILE")
             .stdout(Stdio::piped())
@@ -568,8 +575,10 @@ impl Fixture {
     pub async fn send(&self) -> TcpStream {
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         let head = format!(
-            "POST http://{}/binary?exact=1 HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nX-Binary: ",
-            self.origin, self.origin
+            "POST http://{}/binary?exact=1 HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\n{}X-Binary: ",
+            self.origin,
+            self.origin,
+            proxy_auth::header(ID)
         );
         let mut bytes = head.into_bytes();
         bytes.extend_from_slice(b"\x81\xfe\r\n");
@@ -591,7 +600,7 @@ impl Fixture {
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         // Relative form fails before M3 evaluation or target egress, while the
         // outbox admission check still exposes any recovery or 5xx barrier.
-        stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",proxy_auth::header(ID)).as_bytes()).await.unwrap();
         read_wire(&mut BufReader::new(stream)).await
     }
     pub async fn wait_admission_available(&self) {
@@ -618,7 +627,7 @@ impl Fixture {
                 let mut stream = TcpStream::connect(self.proxy).await.unwrap();
                 // Relative-form targets are rejected before M3 or any target
                 // socket, so readiness polling cannot itself cause egress.
-                stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",proxy_auth::header(ID)).as_bytes()).await.unwrap();
                 let response = read_wire(&mut BufReader::new(stream)).await;
                 if response.line.contains("412") { break; }
                 assert!(response.line.contains("400"), "unexpected stop probe: {response:?}");

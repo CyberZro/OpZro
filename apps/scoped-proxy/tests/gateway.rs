@@ -2,6 +2,8 @@
 mod mock_audit;
 #[path = "support/redis.rs"]
 mod mock_redis;
+#[path = "support/auth.rs"]
+mod proxy_auth;
 
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 
@@ -16,6 +18,8 @@ use tokio::{
 use uuid::Uuid;
 
 const ID: &str = "fb66cc64-81d2-4a0e-94db-324575c967c1";
+const OTHER_ID: &str = "9af27b4f-d1c0-4ff5-83a4-0a45d4303701";
+const OTHER_CLIENT_SEED: [u8; 32] = [0x22; 32];
 const TEST_TOKEN: &str = "test-only-gateway-audit-token";
 const SETUP: Duration = Duration::from_secs(4);
 
@@ -46,6 +50,13 @@ impl Gateway {
             )
             .env("REDIS_URL", format!("redis://{}", redis.address()))
             .env("M4_AUDIT_TOKEN", TEST_TOKEN)
+            .env(
+                "SCOPED_PROXY_CLIENT_PUBLIC_KEYS",
+                proxy_auth::bindings(&[
+                    (ID, proxy_auth::CLIENT_SEED),
+                    (OTHER_ID, OTHER_CLIENT_SEED),
+                ]),
+            )
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -84,6 +95,20 @@ impl Gateway {
     }
 
     async fn request(&self, connect: bool, ids: &[&str]) -> TcpStream {
+        self.request_with_capability(
+            connect,
+            ids,
+            &proxy_auth::capability(ID, proxy_auth::CLIENT_SEED),
+        )
+        .await
+    }
+
+    async fn request_with_capability(
+        &self,
+        connect: bool,
+        ids: &[&str],
+        capability: &str,
+    ) -> TcpStream {
         let target = self.target.local_addr().unwrap();
         let line = if connect {
             format!("CONNECT {target}")
@@ -94,6 +119,9 @@ impl Gateway {
         for id in ids {
             wire.push_str(&format!("X-Security-Assessment-ID: {id}\r\n"));
         }
+        wire.push_str(&format!(
+            "Proxy-Authorization: RedOps-Ed25519 {capability}\r\n"
+        ));
         wire.push_str("Connection: close\r\n\r\n");
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         stream.write_all(wire.as_bytes()).await.unwrap();
@@ -118,6 +146,16 @@ impl Gateway {
 
     async fn assert_no_egress(&self) {
         for listener in [&self.target, &self.policy] {
+            assert!(
+                timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    async fn assert_no_downstream_call(&self) {
+        for listener in [&self.orchestrator, &self.policy, &self.target] {
             assert!(
                 timeout(Duration::from_millis(20), listener.accept())
                     .await
@@ -187,6 +225,26 @@ async fn enforces_state_at_the_listener_before_any_reservation_or_target_connect
     })
     .await
     .expect("gateway denial test timed out");
+}
+
+#[tokio::test]
+async fn rejects_cross_engagement_capabilities_before_any_downstream_call() {
+    timeout(SETUP, async {
+        let gateway = Gateway::start().await;
+        let forged = proxy_auth::capability(OTHER_ID, proxy_auth::CLIENT_SEED);
+        for connect in [false, true] {
+            let caller = gateway
+                .request_with_capability(connect, &[OTHER_ID], &forged)
+                .await;
+            assert_eq!(
+                read_reply(caller).await,
+                (407, json!({"reason": "PROXY_AUTHENTICATION_REQUIRED"}))
+            );
+            gateway.assert_no_downstream_call().await;
+        }
+    })
+    .await
+    .expect("cross-engagement authentication test timed out");
 }
 
 #[tokio::test]

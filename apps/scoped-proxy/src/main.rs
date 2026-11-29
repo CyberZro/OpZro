@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod breaker;
 pub mod delivery;
 pub mod evidence_client;
@@ -46,8 +47,21 @@ fn stop_response(breaker: &Breaker) -> Reply {
     }
 }
 
+fn proxy_auth_required() -> Reply {
+    let mut response = deny(
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        "PROXY_AUTHENTICATION_REQUIRED",
+    );
+    response.headers_mut().insert(
+        header::PROXY_AUTHENTICATE,
+        header::HeaderValue::from_static(auth::CHALLENGE),
+    );
+    response
+}
+
 async fn handle(
     mut req: Request<Incoming>,
+    authorizer: &auth::ClientAuthorizer,
     policy: &PolicyClient,
     breaker: &Breaker,
     transport: &transport::Transport,
@@ -63,6 +77,9 @@ async fn handle(
     let Some(id) = id.filter(|_| ids.next().is_none()) else {
         return deny(StatusCode::BAD_REQUEST, "INVALID_ASSESSMENT_ID");
     };
+    if !authorizer.authorized(req.headers(), id) {
+        return proxy_auth_required();
+    }
     let timing = transport::Timing::start();
     let phase_started = tokio::time::Instant::now();
     let state = tokio::select! {
@@ -170,6 +187,7 @@ async fn handle(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let authorizer = auth::ClientAuthorizer::from_environment()?;
     let policy = PolicyClient::new(&env::var("ORCHESTRATOR_URL")?, &env::var("POLICY_URL")?)?
         .with_audit_token(&env::var("M4_AUDIT_TOKEN")?)?;
     let redis = redis::Client::open(env::var("REDIS_URL")?)?;
@@ -205,10 +223,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let policy = policy.clone();
         let breaker = breaker.clone();
         let transport = transport.clone();
+        let authorizer = authorizer.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let service = service_fn(|req| async {
-                Ok::<_, Infallible>(handle(req, &policy, &breaker, &transport).await)
+                Ok::<_, Infallible>(handle(req, &authorizer, &policy, &breaker, &transport).await)
             });
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
