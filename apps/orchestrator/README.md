@@ -22,6 +22,31 @@ An unknown engagement returns 404.
 
 ## Signing a validation transition
 
+Every `HUMAN_OPERATOR` transition must carry a valid Ed25519 signature from
+`ORCHESTRATOR_OPERATOR_PUBLIC_KEYS`, including transitions whose target is not
+human-only. The signature authenticates the operator and binds the actor,
+engagement, edge, event ID, timestamp, and optional plan fields in the canonical
+envelope. Human-only target states retain the same signature and plan guards.
+
+`AI_AGENT` and `SYSTEM` transition callers authenticate with a bearer credential
+configured in `ORCHESTRATOR_TRANSITION_CALLERS`. This variable is a JSON array;
+each entry has exactly `token`, `actor_type`, `actor_id`, `engagement_ids`, and
+`transitions`. Tokens must contain at least 32 non-whitespace ASCII characters,
+human actor types are rejected, and every engagement UUID and `[from, to]` edge
+is an explicit allowlist entry. Missing or malformed configuration trusts no
+non-human caller. For example:
+
+```json
+[{"token":"replace-with-a-long-random-service-secret","actor_type":"AI_AGENT","actor_id":"agent-runtime:triage","engagement_ids":["6f9619ff-8b86-d011-b42d-00cf4fc964ff"],"transitions":[["DISCOVERY_PASSIVE","ANALYTICAL_TRIAGE"]]}]
+```
+
+Provision these secrets through the service secret store and have production
+ingress strip untrusted `Authorization` headers before adding the credential
+for its authenticated workload. Rotate or remove an entry when its actor,
+engagement assignment, or edge authority changes. The standalone killswitch
+endpoint remains credential-free by design and records server-derived
+`orchestrator:killswitch` attribution.
+
 For `AWAITING_HITL_GATE → CONTROLLED_VALIDATION`, select the plan from the
 engagement's plan listing. Compute its digest from the full returned object,
 including nulls and both stored approval records. A Python client can hash
