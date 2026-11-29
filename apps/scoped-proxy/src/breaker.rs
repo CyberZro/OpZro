@@ -186,6 +186,7 @@ struct State {
     subscription: Subscription,
     stopped: HashSet<Uuid>,
     consecutive: HashMap<Uuid, u64>,
+    pending_5xx: HashMap<Uuid, HashSet<Uuid>>,
 }
 
 impl State {
@@ -283,28 +284,24 @@ impl Breaker {
         Err("killswitch subscription lost".into())
     }
 
-    /// Update M3's cumulative accounting, then observe the single confirmed
-    /// origin result in this process's consecutive breaker. Outstanding
-    /// receipts can still be settled after a stop.
+    /// Update M3's cumulative accounting, then release the matching local
+    /// admission barrier. The origin result was already observed when its
+    /// final status arrived, so settlement retries cannot alter the streak.
+    /// Outstanding receipts can still be settled after a stop.
     pub async fn settle(
         &self,
         redis: &redis::Client,
-        policy: &PolicyClient,
         id: Uuid,
         reservation: Uuid,
         status: u16,
-        threshold: NonZeroU64,
     ) -> Result<(), AccountingError> {
-        // A client disconnect after Redis receives the CAS must not discard
-        // a confirmed observation or the corresponding M2 halt.
+        // A client disconnect after Redis receives the CAS must not leave a
+        // confirmed reservation behind the process-local admission barrier.
         let breaker = self.clone();
         let redis = redis.clone();
-        let policy = policy.clone();
         tokio::spawn(async move {
             complete_reservation(&redis, id, reservation, status).await?;
-            if breaker.observe(id, status, threshold) {
-                drop(breaker.deliver_stop(id, &policy));
-            }
+            breaker.confirm_settlement(id, reservation);
             Ok(())
         })
         .await
@@ -312,9 +309,8 @@ impl Breaker {
     }
 
     /// Process-local observer for a stream of distinct final origin responses.
-    /// Receipt-based integrations use settle() alone so retries cannot change
-    /// a local streak. The tripper observes the first M2 delivery result;
-    /// once latched, delivery proceeds independently of the caller.
+    /// The tripper observes the first M2 delivery result; once latched,
+    /// delivery proceeds independently of the caller.
     pub async fn record_final_status(
         &self,
         id: Uuid,
@@ -325,7 +321,7 @@ impl Breaker {
         if !(200..=599).contains(&status) {
             return Err("expected a final HTTP response status".into());
         }
-        if !self.observe(id, status, threshold) {
+        if !self.observe(id, status, threshold, None) {
             return Ok(());
         }
         self.deliver_stop(id, policy)
@@ -335,9 +331,9 @@ impl Breaker {
         Ok(())
     }
 
-    /// The durable path observes a newly received final origin status once,
-    /// synchronously before any further await. Settlement retries never call
-    /// this observer. Local denial precedes asynchronous durable stop delivery.
+    /// Observe a newly received final origin status once, synchronously before
+    /// any further await. Settlement retries never call this observer. Local
+    /// denial precedes asynchronous durable stop delivery.
     #[allow(dead_code)] // Standalone breaker integration tests compile this module.
     pub fn observe_final_status(
         &self,
@@ -346,13 +342,47 @@ impl Breaker {
         threshold: NonZeroU64,
         policy: &PolicyClient,
     ) {
-        if self.observe(id, status, threshold) {
+        if self.observe(id, status, threshold, None) {
             drop(self.deliver_stop(id, policy));
         }
     }
 
-    fn observe(&self, id: Uuid, status: u16, threshold: NonZeroU64) -> bool {
+    /// Atomically observe a legacy final status and hold later admissions after
+    /// a 5xx until M3 proves its exact reservation/status settlement.
+    pub fn observe_unsettled_final_status(
+        &self,
+        id: Uuid,
+        reservation: Uuid,
+        status: u16,
+        threshold: NonZeroU64,
+        policy: &PolicyClient,
+    ) {
+        if self.observe(id, status, threshold, Some(reservation)) {
+            drop(self.deliver_stop(id, policy));
+        }
+    }
+
+    pub fn settlement_pending(&self, id: Uuid) -> bool {
+        self.state().pending_5xx.contains_key(&id)
+    }
+
+    fn confirm_settlement(&self, id: Uuid, reservation: Uuid) {
         let mut state = self.state();
+        if let Some(pending) = state.pending_5xx.get_mut(&id) {
+            pending.remove(&reservation);
+            if pending.is_empty() {
+                state.pending_5xx.remove(&id);
+            }
+        }
+    }
+
+    fn observe(&self, id: Uuid, status: u16, threshold: NonZeroU64, pending: Option<Uuid>) -> bool {
+        let mut state = self.state();
+        if (500..=599).contains(&status)
+            && let Some(reservation) = pending
+        {
+            state.pending_5xx.entry(id).or_default().insert(reservation);
+        }
         if state.stopped.contains(&id) {
             return false;
         }

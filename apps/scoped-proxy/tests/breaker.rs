@@ -290,7 +290,7 @@ async fn reply_snapshot(conn: &mut BufReader<TcpStream>, id: Uuid, raw: &str, re
 }
 
 #[tokio::test]
-async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
+async fn immediate_observation_and_redis_settlement_are_each_exactly_once() {
     let (m2, policy) = MockM2::start().await;
     let redis_pubsub = MockRedis::start().await;
     let breaker = Breaker::default();
@@ -304,6 +304,10 @@ async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
     let threshold = NonZeroU64::new(2).unwrap();
     let mut stored = json!({"credit":120021,"at_us":1750000000000017_i64,"rate":2,"active_workers":2,"errors_5xx":7});
     for (receipt, duplicate) in [(first, false), (first, true), (second, false)] {
+        if !duplicate {
+            breaker.observe_unsettled_final_status(id, receipt, 503, threshold, &policy);
+            assert!(breaker.settlement_pending(id));
+        }
         let handle_cas = async {
             let mut conn = BufReader::new(listener.accept().await.unwrap().0);
             let workers = stored["active_workers"].as_u64().unwrap();
@@ -326,10 +330,7 @@ async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
                 conn.get_mut().write_all(b"+ok\r\n").await.unwrap();
             }
         };
-        let (settled, ()) = tokio::join!(
-            breaker.settle(&account, &policy, id, receipt, 503, threshold),
-            handle_cas,
-        );
+        let (settled, ()) = tokio::join!(breaker.settle(&account, id, receipt, 503), handle_cas,);
         assert_eq!(
             settled,
             if duplicate {
@@ -338,6 +339,7 @@ async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
                 Ok(())
             }
         );
+        assert!(!breaker.settlement_pending(id));
         assert_eq!(breaker.blocked(id), receipt == second);
     }
     let halt = m2.accept_stop(id, &breaker).await;

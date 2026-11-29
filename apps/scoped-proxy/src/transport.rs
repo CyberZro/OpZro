@@ -484,6 +484,12 @@ impl Transport {
             },
         };
         Timing::record(&timing, "admission_lock", phase_started);
+        if self.breaker.settlement_pending(id) {
+            return deny(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "POLICY_COMPLETION_UNAVAILABLE",
+            );
+        }
         if self
             .outbox
             .as_ref()
@@ -645,6 +651,14 @@ impl Transport {
                 workspace.manifest.breaker_threshold(),
                 &self.policy,
             );
+        } else {
+            self.breaker.observe_unsettled_final_status(
+                id,
+                reservation,
+                status.as_u16(),
+                workspace.manifest.breaker_threshold(),
+                &self.policy,
+            );
         }
         let mut response_headers = origin.headers().clone();
         let phase_started = Instant::now();
@@ -741,14 +755,7 @@ impl Transport {
         let phase_started = Instant::now();
         let settled = self
             .breaker
-            .settle(
-                &self.redis,
-                &self.policy,
-                id,
-                reservation,
-                status.as_u16(),
-                workspace.manifest.breaker_threshold(),
-            )
+            .settle(&self.redis, id, reservation, status.as_u16())
             .await
             .is_ok();
         Timing::record(&timing, "settle", phase_started);
