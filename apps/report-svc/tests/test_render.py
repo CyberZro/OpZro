@@ -56,7 +56,7 @@ def example_report() -> ReportData:
 def example_chain_report() -> ReportData:
     data = example_report()
     first = replace(data.findings[0], cwe="CWE-778 — Insufficient Logging")
-    second = replace(data.findings[1], evidence_links=(SECOND_ARTIFACT,))
+    second = replace(data.findings[1], status="CONFIRMED", evidence_links=(SECOND_ARTIFACT,))
     return replace(data, findings=(first, second), chains=(ReportChain(
         id="reviewed-chain-01",
         hops=(NarrativeHop(first, "Compared archived audit records.", ENTRY, INTERMEDIATE),
@@ -274,7 +274,6 @@ def test_exported_chain_narrative_snapshot() -> None:
         "OPERATOR_PROVIDED · Narrative override for reviewed-chain-01",
         "The operator recorded a narrower interpretation.",
         "CHAIN_DERIVED · reviewed-chain-01",
-        "Path includes findings without CONFIRMED disposition.",
         "Entry point and hop 1 · OBS-001 · Missing audit entries",
         "Status: CONFIRMED",
         "Technique: Compared archived audit records.",
@@ -283,7 +282,7 @@ def test_exported_chain_narrative_snapshot() -> None:
         "CWE: CWE-778 — Insufficient Logging",
         "Evidence SHA-256 and retrieval (M7 paths)", ARTIFACT,
         "Hop 2 · OBS-002 · Retention setting reviewed",
-        "Status: FALSE_POSITIVE",
+        "Status: CONFIRMED",
         "Technique: No reviewed summary supplied.",
         "CVSS v4.0: Unscored",
         f"Graph nodes: {INTERMEDIATE} → {TERMINAL}",
@@ -305,3 +304,13 @@ def test_exported_chain_narrative_snapshot() -> None:
         assert {relation.attrib["Target"] for relation in relations if relation.attrib.get("TargetMode") == "External"} == {
             ARTIFACT, SECOND_ARTIFACT,
         }
+
+
+def test_derived_chain_refuses_non_confirmed_hop() -> None:
+    data = example_chain_report()
+    chain = data.chains[0]
+    second = chain.hops[1]
+    false_positive = replace(second, finding=replace(second.finding, status="FALSE_POSITIVE"))
+    unsafe = replace(data, chains=(replace(chain, hops=(chain.hops[0], false_positive)),))
+    with pytest.raises(ValueError, match="^Narrative chains require CONFIRMED findings$"):
+        render_report(unsafe, [Section.ATTACK_NARRATIVES])
