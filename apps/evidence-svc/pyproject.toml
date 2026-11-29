@@ -17,8 +17,9 @@ dependencies = [
 test = ["httpx>=0.27,<1", "mypy>=1.11", "pytest>=8"]
 
 # Run uvicorn main:app on the trusted service network. EVIDENCE_ROOT is a
-# private local filesystem directory for both the objects and their link index.
-# DATABASE_URL needs SELECT on findings and immutable_audit_log.
+# private local filesystem directory for immutable objects. DATABASE_URL needs
+# SELECT on findings, immutable_audit_log, and finding_evidence_receipts, plus
+# INSERT on finding_evidence_receipts; it must not have findings.status UPDATE.
 # Tests use a disposable EVIDENCE_TEST_DATABASE_URL with schema creation rights.
 [tool.uv.sources]
 redops-contracts = { path = "../../packages/contracts-py" }

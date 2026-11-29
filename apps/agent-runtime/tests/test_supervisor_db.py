@@ -71,6 +71,56 @@ class Database:
                 (engagement_id,),
             ).fetchall()
 
+    def promote(self, engagement_id: UUID, finding_id: str, status: str) -> None:
+        """Represent a completed M2/M7 human review without granting M5 status UPDATE."""
+        occurred_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        evidence_sha256 = "a" * 64
+        with self.connect() as conn:
+            previous = "0" * 64
+            evidence_event = {
+                "event_id": str(uuid4()), "engagement_id": str(engagement_id),
+                "occurred_at": occurred_at, "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
+                "event_type": "EVIDENCE_FIXTURE", "payload": {"synthetic": True},
+            }
+            document = json.dumps(evidence_event, sort_keys=True, separators=(",", ":"))
+            evidence_hash = hashlib.sha256(bytes.fromhex(previous) + document.encode()).hexdigest()
+            row = conn.execute(
+                """INSERT INTO immutable_audit_log (payload,prev_record_hash,record_hash)
+                   VALUES (%s::jsonb,%s,%s) RETURNING seq_id""",
+                (document, previous, evidence_hash),
+            ).fetchone()
+            assert row is not None
+            conn.execute(
+                """INSERT INTO finding_evidence_receipts
+                       (engagement_id,finding_id,sha256,ledger_seq_id,record_hash)
+                   VALUES (%s,%s,%s,%s,%s)""",
+                (engagement_id, finding_id, evidence_sha256, row[0], evidence_hash),
+            )
+
+            promotion_id = uuid4()
+            promotion_event = {
+                "event_id": str(promotion_id), "engagement_id": str(engagement_id),
+                "occurred_at": occurred_at, "actor_kind": "HUMAN_OPERATOR", "actor_id": "reviewer",
+                "event_type": "finding.status_changed", "payload": {
+                    "finding_id": finding_id, "from_status": "HYPOTHESIS", "to_status": status,
+                    "evidence_sha256": evidence_sha256, "evidence_record_hash": evidence_hash,
+                    "operator_signature": {"signer_id": "reviewer", "signature": "0" * 128},
+                    "requested_at": occurred_at,
+                },
+            }
+            document = json.dumps(promotion_event, sort_keys=True, separators=(",", ":"))
+            promotion_hash = hashlib.sha256(bytes.fromhex(evidence_hash) + document.encode()).hexdigest()
+            conn.execute(
+                """INSERT INTO immutable_audit_log (payload,prev_record_hash,record_hash)
+                   VALUES (%s::jsonb,%s,%s)""",
+                (document, evidence_hash, promotion_hash),
+            )
+            conn.execute(
+                """UPDATE findings SET status=%s,status_event_id=%s
+                   WHERE engagement_id=%s AND id=%s""",
+                (status, promotion_id, engagement_id, finding_id),
+            )
+
 
 @pytest.fixture
 def database() -> Iterator[Database]:
@@ -200,11 +250,7 @@ def test_success_is_insert_only_and_replay_preserves_human_status(database: Data
     assert plans[0][1:] == ("READ_ONLY", None, None)
 
     # This fixture change represents a later human review. M5 must not overwrite it.
-    with database.connect() as conn:
-        conn.execute(
-            "UPDATE findings SET status = 'CONFIRMED' WHERE engagement_id = %s",
-            (engagement_id,),
-        )
+    database.promote(engagement_id, str(findings[0][0]), "CONFIRMED")
     store.enqueue(task)
     replay, = supervisor.run_pending((task,))
     assert replay.status == "UNCHANGED"

@@ -1,7 +1,6 @@
-"""Internal artifact storage and the read-only evidence-before-promotion gate."""
+"""Internal artifact storage and durable evidence receipts for guarded promotion."""
 
 import os
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -71,7 +70,7 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         directory = root if root is not None else Path(os.environ["EVIDENCE_ROOT"])
         store = ArtifactStore(directory)
-        links = LinkIndex(directory, database_url or os.environ["DATABASE_URL"], store)
+        links = LinkIndex(database_url or os.environ["DATABASE_URL"], store)
         app.state.services = Services(store, links)
         yield
 
@@ -90,7 +89,6 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(OSError)
-    @app.exception_handler(sqlite3.Error)
     @app.exception_handler(psycopg.Error)
     async def unavailable(request: Request, exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": "Evidence storage unavailable"})
@@ -131,7 +129,7 @@ def create_app(*, root: Path | None = None, database_url: str | None = None) -> 
 
     @app.post("/findings/{id:path}/verify-evidence")
     def verify_evidence(id: FindingId, resources: Resources, engagement_id: UUID | None = None) -> EvidenceCheck:
-        """Check the evidence prerequisite without changing the finding's status."""
+        """Check the live artifact behind the durable promotion receipt."""
         return EvidenceCheck(ok=resources.links.has_linked_evidence(id, engagement_id))
 
     return app

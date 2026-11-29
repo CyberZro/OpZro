@@ -20,6 +20,28 @@ to `ROE_LOCKED` are separate operations.
 text ID with PostgreSQL's `C` collation. An empty collection returns `[]`.
 An unknown engagement returns 404.
 
+## Promoting a finding
+
+`POST /engagements/{id}/finding-promotions` is the status writer for human
+review. The frozen request binds `event_id`, engagement and finding IDs,
+expected and target statuses, operator identity and timestamp, plus the M7
+artifact SHA-256 and ledger record hash. Sign the sorted-key, compact UTF-8 JSON
+of every request field except `promotion_signature` with the operator's Ed25519
+key. The signature object uses the existing `{signer_id, signature}` shape.
+
+M7 must first accept `/link`, which persists an append-only PostgreSQL receipt
+for the exact artifact, finding, engagement and ledger row. M2 locks the
+engagement and finding, verifies that receipt, appends the human audit event and
+updates status in one transaction. Replaying the same event and body returns the
+original ledger hash; stale status, missing evidence, signature failure and
+conflicting event reuse leave both status and ledger unchanged. New findings
+still start at `HYPOTHESIS`. Append-only status history permanently consumes
+each promotion event, including after a finding cycles through later statuses.
+
+The upgrade intentionally does not trust the former service-local SQLite link
+index. Re-submit existing `/link` requests to create durable receipts before
+promoting or reporting those findings; CAS uploads remain idempotent.
+
 ## Signing a validation transition
 
 For `AWAITING_HITL_GATE → CONTROLLED_VALIDATION`, select the plan from the

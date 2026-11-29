@@ -27,6 +27,7 @@ from redis.exceptions import RedisError
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receipt, lock_engagement
 from deps import Services, services
 from engagements import router as engagements_router
+from finding_promotions import router as finding_promotions_router
 from ledger import (
     AuditReplayConflict, EngagementNotFound, get_state, halt_engagement, read_ledger,
     record_audit_event, record_review_transition,
@@ -112,7 +113,7 @@ def create_app(
                 kwargs={"autocommit": True},
             ) if outbox_path else nullcontext(None)) as audit_pool,
         ):
-            app.state.services = Services(pool, publisher)
+            app.state.services = Services(pool, publisher, keys)
             # Audit acceptance can wait on the engagement row lock and durable
             # SQLite commit. Keep those waits out of the state/transition/stop
             # pool, including the worker and receipt polling. Default mode opens
@@ -137,6 +138,7 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(engagements_router)
+    app.include_router(finding_promotions_router)
 
     @app.exception_handler(EngagementNotFound)
     async def missing_engagement(request: Request, exc: EngagementNotFound) -> JSONResponse:
@@ -147,7 +149,7 @@ def create_app(
         route_name = getattr(request.scope.get("route"), "name", None)
         if route_name in ("create_engagement", "update_roe"):
             return JSONResponse(status_code=422, content={"reason": Reason.INVALID_MANIFEST})
-        if route_name in ("transition", "append_audit"):
+        if route_name in ("transition", "append_audit", "promote_finding"):
             return JSONResponse(status_code=422, content={"reason": Reason.INVALID_EVENT})
         return await request_validation_exception_handler(request, exc)
 

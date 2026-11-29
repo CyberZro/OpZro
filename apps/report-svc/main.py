@@ -371,6 +371,8 @@ def create_app(
                     if context is None:
                         raise
                     raise HTTPException(409, f"{context}: cannot resolve M7 evidence links ({exc.detail})") from None
+                if not links:
+                    raise HTTPException(409, f"Finding {finding.id!r} has no ledger-linked evidence")
                 rows[finding.id] = report_finding(finding, review.findings.get(finding.id, ReviewedFinding()), links)
             chains = report_chains(paths, rows, review, evidence, graph, client)
             data = ReportData(
