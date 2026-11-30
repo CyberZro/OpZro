@@ -142,13 +142,14 @@ def test_cache_scope_denials_only_and_fresh_state_and_redis(sandbox: Sandbox, mo
         calls += 1
         return original(opa, manifest, request, now, runtime)
 
-    def state_request(_: httpx.Request) -> httpx.Response:
+    def state_check(_: httpx.Client, __: str, ___: str) -> Decision | None:
         nonlocal checks
         checks += 1
-        return httpx.Response(200, json={"state": state})
+        return None if state == "CONTROLLED_VALIDATION" else Decision(reason="STATE_DENIED")
 
     monkeypatch.setattr(main, "check_rules", counted)
-    with sandbox.service(state=state_request) as client:
+    monkeypatch.setattr(main, "check_state", state_check)
+    with sandbox.service(bypass_pause=False) as client:
         for _ in range(2):
             denied = client.post("/evaluate", json=envelope(digest, host="outside.example.com"))
             assert denied.json() == {"allow": False, "reason": "SCOPE_DENIED"}

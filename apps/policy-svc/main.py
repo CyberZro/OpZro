@@ -512,20 +512,26 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
     return Decision(allow=True, reason="ALLOWED")
 
 
-def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | None:
+def check_state(
+    orchestrator: httpx.Client, engagement_id: str, manifest_hash: str,
+) -> Decision | None:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
         return Decision(reason="INVALID_ENGAGEMENT_ID")
     try:
-        answer = orchestrator.get(f"/engagements/{engagement_id}/state")
+        answer = orchestrator.get(f"/engagements/{engagement_id}/authority")
         answer.raise_for_status()
         state = strict_json(answer.content)
     except (httpx.HTTPError, ValueError):
         return Decision(reason="STATE_UNAVAILABLE")
-    # This API evaluates client-target traffic. Active validation requires
-    # human approval in M2. A missing or unrecognized state denies admission.
-    if state != {"state": EngagementState.CONTROLLED_VALIDATION}:
-        return Decision(reason="STATE_DENIED")
-    return None
+    # Keep the active-validation pause authoritative even when M2 authenticates
+    # an exact digest binding. This check runs inside every reservation retry,
+    # so a paused request cannot consume capacity or receive a receipt.
+    if state == {
+        "state": EngagementState.CONTROLLED_VALIDATION,
+        "roe_manifest_hash": manifest_hash,
+    }:
+        return Decision(reason="TRANSITION_UNAVAILABLE")
+    return Decision(reason="STATE_DENIED")
 
 
 def create_app(
@@ -534,15 +540,19 @@ def create_app(
     clock: Callable[[], datetime] | None = None,
     transport: httpx.BaseTransport | None = None,
     time_us: Callable[[], int] | None = None,
+    authority_token: str | None = None,
 ) -> FastAPI:
     utc_now = clock or (lambda: datetime.now(timezone.utc))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         directory = manifest_dir or Path(os.environ["POLICY_MANIFEST_DIR"])
+        token = authority_token if authority_token is not None else os.environ.get("M4_AUDIT_TOKEN")
+        authority_headers = {"Authorization": "Bearer " + token} if token else {}
         with (
             httpx.Client(base_url=orchestrator_url or os.environ["ORCHESTRATOR_URL"],
-                         transport=transport, trust_env=False, timeout=2) as orchestrator,
+                         transport=transport, trust_env=False, timeout=2,
+                         headers=authority_headers) as orchestrator,
             httpx.Client(base_url=opa_url or os.environ["OPA_URL"], trust_env=False, timeout=2) as opa,
             Redis.from_url(redis_url or os.environ["REDIS_URL"], decode_responses=True,
                            socket_connect_timeout=2, socket_timeout=2) as redis,
@@ -653,7 +663,9 @@ def create_app(
             decision, reservation = store.reserve(
                 manifest.engagement_id, manifest.traffic_constraints.max_requests_per_second, judge,
                 authority=services.authority,
-                state_check=lambda: check_state(services.orchestrator, manifest.engagement_id),
+                state_check=lambda: check_state(
+                    services.orchestrator, manifest.engagement_id, evaluation.manifest_hash,
+                ),
                 allow_recheck=recheck_window,
             )
         except (RedisError, ValueError):

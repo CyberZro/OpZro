@@ -50,6 +50,7 @@ def test_each_unsigned_field_is_bound_by_signature() -> None:
         "occurred_at": "2026-12-01T08:00:01Z",
         "approved_plan_id": "bf5af540-147a-4976-844b-3f2b3ce5e4fd",
         "approved_plan_hash": "ab" * 32,
+        "roe_manifest_hash": "cd" * 32,
     }
     assert alternatives.keys() == TransitionEvent.model_fields.keys() - {"hitl_signature"}
     key = Ed25519PrivateKey.generate()
@@ -95,11 +96,28 @@ def test_bound_plan_fields_use_existing_canonical_json() -> None:
         assert json.loads(event.model_dump_json()) == {**expected, "hitl_signature": None}
 
 
+def test_bound_roe_digest_uses_existing_canonical_json() -> None:
+    digest = "cd" * 32
+    event = TransitionEvent.model_validate({**UNSIGNED, "roe_manifest_hash": digest})
+    expected = {**UNSIGNED, "roe_manifest_hash": digest}
+    assert event.canonical_envelope() == json.dumps(
+        expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    assert json.loads(event.model_dump_json()) == {**expected, "hitl_signature": None}
+
+
 @pytest.mark.parametrize("value", ["ab" * 31, "AB" * 32, "a" * 63 + "\x00"])
 def test_malformed_approved_plan_hash_is_rejected(value: str) -> None:
     with pytest.raises(ValidationError) as error:
         TransitionEvent.model_validate({**UNSIGNED, "approved_plan_hash": value})
     assert error.value.errors()[0]["loc"] == ("approved_plan_hash",)
+
+
+@pytest.mark.parametrize("value", ["cd" * 31, "CD" * 32, "c" * 63 + "\x00"])
+def test_malformed_roe_manifest_hash_is_rejected(value: str) -> None:
+    with pytest.raises(ValidationError) as error:
+        TransitionEvent.model_validate({**UNSIGNED, "roe_manifest_hash": value})
+    assert error.value.errors()[0]["loc"] == ("roe_manifest_hash",)
 
 
 def test_destructive_plan_requires_independent_approvals() -> None:

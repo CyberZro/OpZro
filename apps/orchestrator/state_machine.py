@@ -24,6 +24,9 @@ class Reason(StrEnum):
     PLAN_BINDING_REQUIRED = "PLAN_BINDING_REQUIRED"
     PLAN_NOT_FOUND = "PLAN_NOT_FOUND"
     PLAN_HASH_MISMATCH = "PLAN_HASH_MISMATCH"
+    ROE_BINDING_REQUIRED = "ROE_BINDING_REQUIRED"
+    ROE_MANIFEST_NOT_FOUND = "ROE_MANIFEST_NOT_FOUND"
+    ROE_MANIFEST_HASH_MISMATCH = "ROE_MANIFEST_HASH_MISMATCH"
     TRANSITION_UNAVAILABLE = "TRANSITION_UNAVAILABLE"
 
 
@@ -81,10 +84,15 @@ def require_review_transition(
     event: TransitionEvent,
     trusted_keys: Mapping[str, Ed25519PublicKey],
 ) -> None:
-    """Validate the submitted edge and its signer before acquiring a database lock."""
+    """Validate the submitted edge and its signer."""
     source, target = event.from_state, event.to_state
     if (source, target) not in ALLOWED_TRANSITIONS:
         raise TransitionDenied(Reason.ILLEGAL_TRANSITION, 409)
+    # Active validation remains fail-closed while the operator/cockpit approval
+    # workflow is incomplete. A valid signature or plan binding must not turn
+    # this deferred edge into an executable admission authority.
+    if target == EngagementState.CONTROLLED_VALIDATION:
+        raise TransitionDenied(Reason.TRANSITION_UNAVAILABLE, 403)
     signature_required = target in HUMAN_ONLY_TARGET_STATES
     if signature_required or event.hitl_signature is not None:
         if not verify_human_signature(event, trusted_keys):

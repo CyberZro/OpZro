@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
 from uuid import UUID
 
-from contracts.events import ActorType, AuditEvent, EngagementState, TransitionEvent
+from contracts.events import ActorType, AuditEvent, EngagementState, Sha256Hex, TransitionEvent
 from contracts.ledger import LedgerRecord
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -28,7 +28,7 @@ from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receip
 from deps import Services, services
 from engagements import router as engagements_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_state, halt_engagement, read_ledger,
+    AuditReplayConflict, EngagementNotFound, get_authority, get_state, halt_engagement, read_ledger,
     record_audit_event, record_review_transition,
 )
 from signatures import load_operator_public_keys
@@ -39,6 +39,11 @@ Resources = Annotated[Services, Depends(services)]
 
 class StateResponse(BaseModel):
     state: EngagementState
+
+
+class AuthorityResponse(BaseModel):
+    state: EngagementState
+    roe_manifest_hash: Sha256Hex | None
 
 
 class TransitionError(BaseModel):
@@ -160,6 +165,12 @@ def create_app(
         with resources.database.connection() as conn:
             return StateResponse(state=get_state(conn, id))
 
+    @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
+    def authority(id: UUID, resources: Resources) -> AuthorityResponse:
+        with resources.database.connection() as conn:
+            state, manifest_hash = get_authority(conn, id)
+        return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
+
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
                since: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0) -> list[LedgerRecord]:
@@ -276,18 +287,20 @@ def create_app(
         responses={
             403: {
                 "model": TransitionError,
-                "description": "A required human signature is missing or invalid, or an optional signature is invalid.",
+                "description": "A required human signature is missing or invalid, an optional signature is invalid, or active validation is paused.",
             },
-            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing plan binding."},
+            404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
         },
     )
     def transition(id: UUID, event: TransitionEvent, resources: Resources) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
-        Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
-        requires a trusted human signature, including manual reset after a halt.
+        Entry to ROE_LOCKED and COMPLETED_ARCHIVED requires a trusted human
+        signature, including manual reset after a halt. Entry to
+        CONTROLLED_VALIDATION remains fail-closed with TRANSITION_UNAVAILABLE.
+        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Entry to CONTROLLED_VALIDATION also binds the approval to the stored
         plan in this engagement via approved_plan_id and approved_plan_hash.
         Applied transition event IDs cannot be reused within an engagement.

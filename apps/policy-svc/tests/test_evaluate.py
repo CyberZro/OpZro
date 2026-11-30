@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import time
+from unittest.mock import patch
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import httpx
+import main
 import pytest
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, given, settings
@@ -83,11 +85,6 @@ def decision(response: httpx.Response, expected: bool) -> None:
     assert bool(response.headers.get(HEADER)) is expected
 
 
-def ready(request: httpx.Request) -> httpx.Response:
-    assert request.method == "GET" and request.url.path.endswith("/state")
-    return httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"})
-
-
 @dataclass
 class Sandbox:
     directory: Path
@@ -95,6 +92,7 @@ class Sandbox:
     opa: str
     store: AccountStore
     created_keys: set[str] = field(default_factory=set)
+    authorities: dict[str, str] = field(default_factory=dict)
 
     def provision(
         self, *, exact: bool = False, initialize: bool = True, mode: str = "HYBRID",
@@ -115,6 +113,11 @@ class Sandbox:
         engagement: str = manifest["engagement_id"]
         digest = hashlib.sha256(raw).hexdigest()
         (self.directory / f"{digest}.json").write_bytes(raw)
+        try:
+            authority_key = str(UUID(engagement))
+        except ValueError:
+            authority_key = engagement
+        self.authorities.setdefault(authority_key, digest)
         if initialize:
             key = self.store._key(engagement)
             if key not in self.created_keys:
@@ -123,20 +126,41 @@ class Sandbox:
             self.store.initialize(engagement)
         return engagement, digest
 
+    def ready(self, request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path.endswith("/authority")
+        assert request.headers.get("Authorization") == "Bearer test-m4"
+        engagement = request.url.path.split("/")[-2]
+        try:
+            authority_key = str(UUID(engagement))
+        except ValueError:
+            authority_key = engagement
+        return httpx.Response(200, json={
+            "state": "CONTROLLED_VALIDATION",
+            "roe_manifest_hash": self.authorities[authority_key],
+        })
+
     @contextmanager
     def service(
-        self, *, state: Callable[[httpx.Request], httpx.Response] = ready,
+        self, *, state: Callable[[httpx.Request], httpx.Response] | None = None,
         now: datetime = NOW, time_us: Callable[[], int] | None = None,
         opa: str | None = None, redis_url: str | None = None,
+        bypass_pause: bool = True,
     ) -> Iterator[TestClient]:
         app = create_app(
             manifest_dir=self.directory, orchestrator_url="http://orchestrator.invalid",
             opa_url=opa if opa is not None else self.opa,
             redis_url=redis_url if redis_url is not None else self.redis_url,
-            clock=lambda: now, time_us=time_us, transport=httpx.MockTransport(state),
+            clock=lambda: now, time_us=time_us,
+            transport=httpx.MockTransport(state or self.ready), authority_token="test-m4",
         )
-        with TestClient(app) as client:
-            yield client
+        if bypass_pause:
+            # Exercise dormant policy/accounting behavior without adding a
+            # production switch that could lift the active-validation pause.
+            with patch.object(main, "check_state", return_value=None), TestClient(app) as client:
+                yield client
+        else:
+            with TestClient(app) as client:
+                yield client
 
 
 @pytest.fixture
@@ -159,8 +183,8 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
 
     def fixture_state(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/engagements/{engagement}/state"
-        return ready(request)
+        assert request.url.path == f"/engagements/{engagement}/authority"
+        return sandbox.ready(request)
 
     with sandbox.service(state=fixture_state) as client:
         for overrides in (
@@ -261,19 +285,41 @@ def test_fuzz_invalid_fields(fuzz_client: tuple[TestClient, str], field: str, va
 @pytest.mark.parametrize("state", ["INIT_SCOPING", "DISCOVERY_PASSIVE", "AWAITING_HITL_GATE", "UNKNOWN"])
 def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
     _, digest = sandbox.provision()
-    with sandbox.service(state=lambda _: httpx.Response(200, json={"state": state})) as client:
+    with sandbox.service(state=lambda _: httpx.Response(200, json={
+        "state": state, "roe_manifest_hash": digest,
+    }), bypass_pause=False) as client:
         decision(client.post("/evaluate", json=envelope(digest)), False)
 
 
-def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
+@pytest.mark.parametrize("authority_hash", [None, "0" * 64])
+def test_authority_digest_mismatch_denies(sandbox: Sandbox, authority_hash: str | None) -> None:
+    _, digest = sandbox.provision()
+    with sandbox.service(state=lambda _: httpx.Response(200, json={
+        "state": "CONTROLLED_VALIDATION", "roe_manifest_hash": authority_hash,
+    }), bypass_pause=False) as client:
+        denied = client.post("/evaluate", json=envelope(digest))
+        decision(denied, False)
+        assert denied.json()["reason"] == "STATE_DENIED"
+
+
+def test_matching_authority_stays_paused_without_reservation(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision()
     state = "CONTROLLED_VALIDATION"
-    with sandbox.service(state=lambda _: httpx.Response(200, json={"state": state})) as client:
-        admitted = client.post("/evaluate", json=envelope(digest))
-        decision(admitted, True)
-        assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)
+
+    def authority(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/engagements/{engagement}/authority"
+        assert request.headers.get("Authorization") == "Bearer test-m4"
+        return httpx.Response(200, json={"state": state, "roe_manifest_hash": digest})
+
+    with sandbox.service(state=authority, bypass_pause=False) as client:
+        paused = client.post("/evaluate", json=envelope(digest))
+        decision(paused, False)
+        assert paused.json()["reason"] == "TRANSITION_UNAVAILABLE"
+        assert sandbox.store._read(sandbox.store._key(engagement))[1].active_workers == 0
         state = "HALTED_KILLSWITCH"
-        decision(client.post("/evaluate", json=envelope(digest)), False)
+        halted = client.post("/evaluate", json=envelope(digest))
+        decision(halted, False)
+        assert halted.json()["reason"] == "STATE_DENIED"
 
 
 def test_unavailable_dependencies_deny(sandbox: Sandbox) -> None:
@@ -283,7 +329,7 @@ def test_unavailable_dependencies_deny(sandbox: Sandbox) -> None:
         raise httpx.ConnectError("test-only orchestrator outage")
 
     for handler in (offline, lambda _: httpx.Response(404), lambda _: httpx.Response(200, json={})):
-        with sandbox.service(state=handler) as client:
+        with sandbox.service(state=handler, bypass_pause=False) as client:
             decision(client.post("/evaluate", json=envelope(digest)), False)
     with sandbox.service(opa="http://127.0.0.1:1") as client:
         decision(client.post("/evaluate", json=envelope(digest)), False)

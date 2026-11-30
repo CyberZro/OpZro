@@ -26,6 +26,7 @@ import main
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, canonical_event
 from ledger import AuditReplayConflict, GENESIS_HASH, hash_record
 from main import create_app
+from roe_helpers import seed_manifest
 
 TOKEN = {"Authorization": "Bearer test-m4"}
 
@@ -215,6 +216,8 @@ def test_crash_after_append_before_ack_replays_original(stalled: TestClient, url
 def test_restart_drains_durable_queue_and_preserves_signed_chain(urls: tuple[str, str], tmp_path: Path,
                                                                monkeypatch: pytest.MonkeyPatch) -> None:
     eid, key = engagement(urls[0]), uuid4()
+    with psycopg.connect(urls[0]) as db:
+        roe_hash = seed_manifest(db, eid)
     operator = Ed25519PrivateKey.generate()
     path = tmp_path / "restart.sqlite3"
     with monkeypatch.context() as patch:
@@ -226,7 +229,7 @@ def test_restart_drains_durable_queue_and_preserves_signed_chain(urls: tuple[str
             transition = TransitionEvent(
                 event_id=str(uuid4()), engagement_id=str(eid), actor_id="operator", actor_type=ActorType.HUMAN_OPERATOR,
                 from_state=EngagementState.INIT_SCOPING, to_state=EngagementState.ROE_LOCKED,
-                occurred_at=datetime.now(timezone.utc),
+                occurred_at=datetime.now(timezone.utc), roe_manifest_hash=roe_hash,
             )
             transition = transition.model_copy(update={"hitl_signature": Ed25519Signature(
                 signer_id="operator", signature=operator.sign(transition.canonical_envelope()).hex(),
