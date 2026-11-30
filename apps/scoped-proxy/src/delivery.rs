@@ -539,16 +539,15 @@ impl Outbox {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let _writer = this.0.writer.lock().unwrap();
-            let (record, removable) = {
+            let removable = {
                 let state = this.0.state.lock().unwrap();
-                let Some(record) = state.records.get(&id).cloned() else {
+                let Some(record) = state.records.get(&id) else {
                     return Ok(true);
                 };
-                let removable = record.rejection.as_ref().map_or_else(
+                record.rejection.as_ref().map_or_else(
                     || record.status.is_some() && (record.settled || state.settled.contains(&id)),
                     |rejection| rejection.evidence_acknowledged && rejection.audit_acknowledged,
-                );
-                (record, removable)
+                )
             };
             // Incomplete records are reconciliation receipts: preserve them
             // across restart even after their evidence and audit are durable.

@@ -27,6 +27,7 @@ from redis.exceptions import RedisError
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receipt, lock_engagement
 from deps import Services, services
 from engagements import router as engagements_router
+from finding_promotions import router as finding_promotions_router
 from ledger import (
     AuditReplayConflict, EngagementNotFound, get_killswitch_control, halt_engagement, read_ledger,
     record_audit_event, record_review_transition,
@@ -94,11 +95,11 @@ def publish_killswitch_control(
     payload = json.dumps({
         "engagement_id": str(engagement_id), "state": state, "epoch": epoch,
     })
-    result = publisher.eval(
+    result: object = publisher.eval(
         KILLSWITCH_CONTROL_SCRIPT, 1, f"redops:killswitch:v1:{engagement_id}",
         str(epoch), token, str(int(halted)), KILLSWITCH_CHANNEL, payload,
     )
-    return result == 1
+    return isinstance(result, int) and result == 1
 
 
 async def validate_audit_wire(request: Request) -> None:
@@ -126,9 +127,19 @@ def create_app(
     trusted_public_keys: Mapping[str, Ed25519PublicKey] | None = None,
     m4_audit_token: str | None = None, audit_outbox_path: str | None = None,
     transition_callers: tuple[TransitionCaller, ...] | None = None,
+    m4_killswitch_token: str | None = None, operator_killswitch_token: str | None = None,
 ) -> FastAPI:
     keys = dict(trusted_public_keys) if trusted_public_keys is not None else load_operator_public_keys()
     audit_token = m4_audit_token if m4_audit_token is not None else os.getenv("M4_AUDIT_TOKEN")
+    stop_tokens = tuple(
+        token.encode()
+        for token in (
+            m4_killswitch_token if m4_killswitch_token is not None else os.getenv("M4_KILLSWITCH_TOKEN"),
+            (operator_killswitch_token if operator_killswitch_token is not None
+             else os.getenv("OPERATOR_KILLSWITCH_TOKEN")),
+        )
+        if token
+    )
     outbox_path = audit_outbox_path or os.getenv("ORCHESTRATOR_AUDIT_OUTBOX")
     callers = validate_transition_callers(
         transition_callers if transition_callers is not None else load_transition_callers()
@@ -143,6 +154,16 @@ def create_app(
             not audit_token or bearer is None or len(request.headers.getlist("authorization")) != 1
             or not secrets.compare_digest(bearer.credentials.encode(), audit_token.encode())
         ):
+            raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+
+    def authenticate_killswitch(
+        request: Request,
+        bearer: HTTPAuthorizationCredentials | None,
+    ) -> None:
+        matches = () if bearer is None else tuple(
+            secrets.compare_digest(bearer.credentials.encode(), token) for token in stop_tokens
+        )
+        if len(request.headers.getlist("authorization")) != 1 or not any(matches):
             raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
     @asynccontextmanager
@@ -160,7 +181,7 @@ def create_app(
                 kwargs={"autocommit": True},
             ) if outbox_path else nullcontext(None)) as audit_pool,
         ):
-            app.state.services = Services(pool, publisher)
+            app.state.services = Services(pool, publisher, keys)
             # Audit acceptance can wait on the engagement row lock and durable
             # SQLite commit. Keep those waits out of the state/transition/stop
             # pool, including the worker and receipt polling. Default mode opens
@@ -185,6 +206,7 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(engagements_router)
+    app.include_router(finding_promotions_router)
 
     @app.exception_handler(EngagementNotFound)
     async def missing_engagement(request: Request, exc: EngagementNotFound) -> JSONResponse:
@@ -195,7 +217,7 @@ def create_app(
         route_name = getattr(request.scope.get("route"), "name", None)
         if route_name in ("create_engagement", "update_roe"):
             return JSONResponse(status_code=422, content={"reason": Reason.INVALID_MANIFEST})
-        if route_name in ("transition", "append_audit"):
+        if route_name in ("transition", "append_audit", "promote_finding"):
             return JSONResponse(status_code=422, content={"reason": Reason.INVALID_EVENT})
         return await request_validation_exception_handler(request, exc)
 
@@ -216,6 +238,14 @@ def create_app(
         except RedisError:
             pass
         return StateResponse(state=current)
+
+    @app.get("/engagements/{id}/validation-admission", status_code=423)
+    def validation_admission(id: UUID) -> JSONResponse:
+        """No stored approval binds both the exact request and the locked RoE."""
+        return JSONResponse(
+            status_code=423, content={"reason": "ACTIVE_VALIDATION_PAUSED"},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
@@ -315,8 +345,7 @@ def create_app(
             return local
         raise HTTPException(404, "Unknown audit event")
 
-    @app.post("/engagements/{id}/killswitch")
-    def killswitch(id: UUID, resources: Resources) -> StopResponse:
+    def stop_engagement(id: UUID, resources: Services) -> StopResponse:
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
             current, epoch = get_killswitch_control(conn, id)
@@ -327,6 +356,17 @@ def create_app(
         except RedisError:
             return StopResponse(ledger_hash=digest, notification_published=False)
         return StopResponse(ledger_hash=digest, notification_published=published)
+
+    @app.post(
+        "/engagements/{id}/killswitch",
+        responses={401: {"description": "Invalid emergency-stop credential"}},
+    )
+    def killswitch(
+        id: UUID, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> StopResponse:
+        authenticate_killswitch(request, bearer)
+        return stop_engagement(id, resources)
 
     @app.post(
         "/engagements/{id}/transition",
@@ -370,8 +410,9 @@ def create_app(
         if event.to_state == EngagementState.HALTED_KILLSWITCH:
             if event.actor_type == ActorType.HUMAN_OPERATOR:
                 require_review_transition(event, keys)
+                authenticate_killswitch(request, bearer)
             require_engagement_id(id, event)
-            return killswitch(id, resources)
+            return stop_engagement(id, resources)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)
             if event.from_state == EngagementState.HALTED_KILLSWITCH:

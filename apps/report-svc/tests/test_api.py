@@ -300,6 +300,17 @@ def test_false_positive_is_eligible(source: SourceFixture, client: TestClient) -
     assert response.status_code == 200, response.text[:2048]
 
 
+@pytest.mark.parametrize("status", ["CONFIRMED", "FALSE_POSITIVE"])
+def test_final_finding_without_evidence_is_refused(
+    source: SourceFixture, client: TestClient, status: str,
+) -> None:
+    source.findings[0]["status"] = status
+    source.evidence[FINDING] = []
+    response = render(client, ["findings"])
+    assert_refused(response, 409)
+    assert response.json()["detail"] == f"Finding {FINDING!r} has no ledger-linked evidence"
+
+
 def test_late_hypothesis_during_render_prevents_release(source: SourceFixture, client: TestClient) -> None:
     source.next_findings = [*source.findings, {**source.findings[0], "id": "new-observation", "status": "HYPOTHESIS"}]
     assert_refused(render(client, ["appendix"]), 409)

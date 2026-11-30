@@ -60,12 +60,18 @@ Exact request timestamps reduce denial-cache hits for newly generated traffic;
 the optimization primarily saves manifest parsing and repeated denied requests.
 It does not claim to remove the OPA round trip for allowed traffic.
 
-## Trusted settlement batching
+## Trusted M4 admission and settlement
 
-`POST /settlements` requires `Authorization: Bearer <M4_AUDIT_TOKEN>`. An absent
-server token disables the route with 503. The frozen, strict local Pydantic
-protocol rejects extra fields, duplicate receipt IDs, invalid UUIDs, non-integer
-statuses, and statuses outside 200–599. A batch has 1–256 completions:
+`POST /evaluate` and `POST /settlements` require
+`Authorization: Bearer <M4_AUDIT_TOKEN>`. Authentication runs before request
+wire validation or any manifest, M2, OPA, or Redis access. Missing, incorrect,
+or duplicate credentials cannot create reservations; an absent server token
+disables both routes with 503. The same credential identifies the governed M4
+proxy for the complete reservation lifecycle.
+
+The frozen, strict local settlement protocol rejects extra fields, duplicate
+receipt IDs, invalid UUIDs, non-integer statuses, and statuses outside 200–599.
+A batch has 1–256 completions:
 
 ```json
 {"engagement_id":"engagement-id","completions":[{"reservation_id":"00000000-0000-0000-0000-000000000001","status_code":503}]}

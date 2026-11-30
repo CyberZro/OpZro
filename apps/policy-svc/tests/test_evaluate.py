@@ -25,6 +25,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from redis import Redis
 
+import main
 from main import AccountStore, RequestBodyLimitMiddleware, create_app
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -33,6 +34,8 @@ NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 TS = "2026-12-01T12:00:00Z"
 HEADER = "X-Policy-Reservation"
 EPOCH_HEADER = "X-Policy-Killswitch-Epoch"
+M4_TOKEN = "test-only-m4-service-secret"
+M4_AUTHORIZATION: dict[str, str] = {"authorization": f"Bearer {M4_TOKEN}"}
 
 
 @pytest.fixture(scope="module")
@@ -88,7 +91,7 @@ def decision(response: httpx.Response, expected: bool) -> None:
 
 
 def ready(request: httpx.Request) -> httpx.Response:
-    assert request.method == "GET" and request.url.path.endswith("/state")
+    assert request.method == "GET" and request.url.path.endswith("/validation-admission")
     return httpx.Response(
         200, json={"state": "CONTROLLED_VALIDATION"},
         headers={"X-Killswitch-Epoch": "0"},
@@ -134,7 +137,7 @@ class Sandbox:
     def service(
         self, *, state: Callable[[httpx.Request], httpx.Response] = ready,
         now: datetime = NOW, time_us: Callable[[], int] | None = None,
-        opa: str | None = None, redis_url: str | None = None,
+        opa: str | None = None, redis_url: str | None = None, authenticated: bool = True,
     ) -> Iterator[TestClient]:
         app = create_app(
             manifest_dir=self.directory, orchestrator_url="http://orchestrator.invalid",
@@ -142,12 +145,16 @@ class Sandbox:
             redis_url=redis_url if redis_url is not None else self.redis_url,
             clock=lambda: now, time_us=time_us, transport=httpx.MockTransport(state),
         )
-        with TestClient(app) as client:
+        headers = M4_AUTHORIZATION if authenticated else {}
+        with TestClient(app, headers=headers) as client:
             yield client
 
 
 @pytest.fixture
-def sandbox(opa_url: str, tmp_path: Path) -> Iterator[Sandbox]:
+def sandbox(
+    opa_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Sandbox]:
+    monkeypatch.setenv("M4_AUDIT_TOKEN", M4_TOKEN)
     url = os.environ.get("POLICY_TEST_REDIS_URL") or os.environ.get("ORCHESTRATOR_TEST_REDIS_URL")
     if not url:
         pytest.fail("Set POLICY_TEST_REDIS_URL to a disposable Redis database")
@@ -161,12 +168,57 @@ def sandbox(opa_url: str, tmp_path: Path) -> Iterator[Sandbox]:
                 redis.delete(*sandbox.created_keys)
 
 
+def test_admission_pause_prevents_reservation_even_for_an_allowed_manifest(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    key = sandbox.store._key(engagement)
+    before = sandbox.store.redis.dump(key)
+
+    def paused(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
+        return httpx.Response(423, json={"reason": "ACTIVE_VALIDATION_PAUSED"})
+
+    with sandbox.service(state=paused) as client:
+        response = client.post("/evaluate", json=envelope(digest))
+        decision(response, False)
+        assert response.json()["reason"] == "ACTIVE_VALIDATION_PAUSED"
+    assert sandbox.store.redis.dump(key) == before
+
+
+def test_evaluate_requires_m4_auth_before_policy_dependencies(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, digest = sandbox.provision()
+    dependency_calls = 0
+
+    def unexpected_dependency(*_: object, **__: object) -> object:
+        nonlocal dependency_calls
+        dependency_calls += 1
+        raise AssertionError("unauthenticated evaluation reached a policy dependency")
+
+    monkeypatch.setattr(main.DecisionCache, "read_manifest", unexpected_dependency)
+    monkeypatch.setattr(main.AccountStore, "reserve", unexpected_dependency)
+    with sandbox.service(authenticated=False) as client:
+        assert client.post("/evaluate", json=envelope(digest)).status_code == 401
+        assert client.post(
+            "/evaluate", json=envelope(digest), headers={"authorization": "Bearer wrong"},
+        ).status_code == 401
+        duplicate = [
+            ("authorization", f"Bearer {M4_TOKEN}"),
+            ("authorization", f"Bearer {M4_TOKEN}"),
+        ]
+        assert client.post("/evaluate", json=envelope(digest), headers=duplicate).status_code == 401
+        monkeypatch.delenv("M4_AUDIT_TOKEN")
+        unavailable = client.post("/evaluate", json=envelope(digest), headers=M4_AUTHORIZATION)
+        assert unavailable.status_code == 503
+    assert dependency_calls == 0
+
+
 def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision(exact=True)
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
 
     def fixture_state(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/engagements/{engagement}/state"
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
         return ready(request)
 
     with sandbox.service(state=fixture_state) as client:
