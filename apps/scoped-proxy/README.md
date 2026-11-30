@@ -50,6 +50,15 @@ settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
 never sent as an unauthenticated policy request. A missing or invalid workspace
 fails closed.
 
+For active validation, M4 resolves M2's current hash-bound plan after the request
+body is bounded. It canonicalizes the actual scheme, normalized authority with
+explicit port, method, raw path and query, sorted end-to-end caller headers, and
+body SHA-256. M3 receives those fields plus the plan ID and row hash and denies
+any difference from the human-approved action before reservation. Transport-only
+headers are excluded because M4 removes or deterministically regenerates them.
+Immediately before origin work, M4 requires M2 to return the same plan identity
+and the reservation's killswitch epoch, closing state-cycle races.
+
 Plain HTTP uses absolute-form request targets. CONNECT requires an explicit
 host and port; decrypted requests stay bound to that authority and engagement.
 Each origin connection uses the exact IP evaluated by M3. Automatic redirects,

@@ -12,6 +12,7 @@ from uuid import UUID
 
 from contracts.events import ActorType, AuditEvent, EngagementState, TransitionEvent
 from contracts.ledger import LedgerRecord
+from contracts.plans import ActivePlan
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -20,7 +21,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg import Error as PostgresError
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from redis import Redis
 from redis.exceptions import RedisError
 
@@ -29,8 +30,8 @@ from deps import Services, services
 from engagements import router as engagements_router
 from finding_promotions import router as finding_promotions_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_killswitch_control, halt_engagement, read_ledger,
-    record_audit_event, record_review_transition,
+    AuditReplayConflict, EngagementNotFound, get_control_authority, get_killswitch_control,
+    halt_engagement, read_ledger, record_audit_event, record_review_transition,
 )
 from signatures import load_operator_public_keys
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
@@ -44,6 +45,7 @@ Resources = Annotated[Services, Depends(services)]
 
 class StateResponse(BaseModel):
     state: EngagementState
+    approval: ActivePlan | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TransitionError(BaseModel):
@@ -228,7 +230,7 @@ def create_app(
     @app.get("/engagements/{id}/state")
     def state(id: UUID, resources: Resources, response: Response) -> StateResponse:
         with resources.database.connection() as conn:
-            current, epoch = get_killswitch_control(conn, id)
+            current, epoch, approval = get_control_authority(conn, id)
         response.headers[KILLSWITCH_EPOCH_HEADER] = str(epoch)
         # The immutable transition row is replayable authority. A read repairs
         # a missed publication, while Redis failure leaves the DB response valid
@@ -237,7 +239,7 @@ def create_app(
             publish_killswitch_control(resources.notifications, id, current, epoch)
         except RedisError:
             pass
-        return StateResponse(state=current)
+        return StateResponse(state=current, approval=approval)
 
     @app.get("/engagements/{id}/validation-admission", status_code=423)
     def validation_admission(id: UUID) -> JSONResponse:
@@ -374,11 +376,12 @@ def create_app(
             401: {"description": "A non-human caller credential is missing or invalid."},
             403: {
                 "model": TransitionError,
+                "description": "A transition or stored plan approval signature is missing or invalid.",
                 "description": "The authenticated caller scope or a required transition signature is invalid.",
             },
             404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
             409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing plan binding."},
+            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, missing plan binding, or missing exact action."},
         },
     )
     def transition(

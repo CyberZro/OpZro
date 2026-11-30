@@ -17,8 +17,9 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import main
-from main import Decision, DecisionCache, HttpRequest, create_app
+from main import Decision, DecisionCache, Evaluation, HttpRequest, create_app
 from settlements import Completion, ConflictingCompletion, SettlementBatch
+from test_evaluate import HEADER, NOW, Sandbox, decision, envelope, opa_url, ready, sandbox
 from test_evaluate import (
     HEADER, M4_AUTHORIZATION, NOW, Sandbox, decision, envelope, opa_url, sandbox,
 )
@@ -144,9 +145,11 @@ def test_cache_scope_denials_only_and_fresh_state_and_redis(sandbox: Sandbox, mo
         calls += 1
         return original(opa, manifest, request, now, runtime)
 
-    def state_request(_: httpx.Request) -> httpx.Response:
+    def state_request(request: httpx.Request) -> httpx.Response:
         nonlocal checks
         checks += 1
+        if state == "CONTROLLED_VALIDATION":
+            return ready(request)
         return httpx.Response(
             200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
         )
@@ -154,15 +157,15 @@ def test_cache_scope_denials_only_and_fresh_state_and_redis(sandbox: Sandbox, mo
     monkeypatch.setattr(main, "check_rules", counted)
     with sandbox.service(state=state_request) as client:
         for _ in range(2):
-            denied = client.post("/evaluate", json=envelope(digest, host="outside.example.com"))
+            denied = client.post("/evaluate", json=envelope(digest, ip="203.0.113.1"))
             assert denied.json() == {"allow": False, "reason": "SCOPE_DENIED"}
         assert calls == 1 and checks == 2
         state = "HALTED_KILLSWITCH"
-        assert client.post("/evaluate", json=envelope(digest, host="outside.example.com")).json()["reason"] == "STATE_DENIED"
+        assert client.post("/evaluate", json=envelope(digest, ip="203.0.113.1")).json()["reason"] == "STATE_DENIED"
         assert checks == 3 and calls == 1
         state = "CONTROLLED_VALIDATION"
         sandbox.store.redis.hset(sandbox.store._key(engagement), "state", "{}")
-        assert client.post("/evaluate", json=envelope(digest, host="outside.example.com")).json()["reason"] == "ACCOUNTING_UNAVAILABLE"
+        assert client.post("/evaluate", json=envelope(digest, ip="203.0.113.1")).json()["reason"] == "ACCOUNTING_UNAVAILABLE"
 
 
 def test_positive_decisions_always_recheck_opa_state_window_runtime_and_manifest(sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,6 +203,8 @@ def test_cached_manifest_cannot_widen_nanosecond_window(sandbox: Sandbox) -> Non
     now = NOW
     app = create_app(manifest_dir=sandbox.directory, orchestrator_url="http://m2.invalid", opa_url=sandbox.opa,
                      redis_url=sandbox.redis_url, clock=lambda: now,
+                     transport=httpx.MockTransport(ready))
+    with TestClient(app) as client:
                      transport=httpx.MockTransport(lambda _: httpx.Response(
                          200, json={"state": "CONTROLLED_VALIDATION"},
                          headers={"X-Killswitch-Epoch": "0"},
@@ -216,21 +221,22 @@ def test_cached_manifest_cannot_widen_nanosecond_window(sandbox: Sandbox) -> Non
 
 def test_cache_bounds_expiry_and_forbidden_classes(monkeypatch: pytest.MonkeyPatch) -> None:
     cache = DecisionCache()
-    request = HttpRequest(method="GET", host="outside.example.com", ip="198.51.100.7", path="/", ts="2026-12-01T12:00:00Z")
+    evaluation = Evaluation.model_validate(envelope("a" * 64, host="outside.example.com"))
     instant = 1.0
     monkeypatch.setattr(time, "monotonic", lambda: instant)
     for reason in ("ALLOWED", "STATE_DENIED", "RATE_DENIED", "BREAKER_DENIED", "WINDOW_DENIED", "POLICY_UNAVAILABLE"):
-        cache.remember("a" * 64, request, Decision(allow=reason == "ALLOWED", reason=reason))
-        assert not cache.scope_denied("a" * 64, request)
-    cache.remember("a" * 64, request, Decision(reason="SCOPE_DENIED"))
-    assert cache.scope_denied("a" * 64, request)
-    assert not cache.scope_denied("b" * 64, request)
+        cache.remember(evaluation, Decision(allow=reason == "ALLOWED", reason=reason))
+        assert not cache.scope_denied(evaluation)
+    cache.remember(evaluation, Decision(reason="SCOPE_DENIED"))
+    assert cache.scope_denied(evaluation)
+    assert not cache.scope_denied(evaluation.model_copy(update={"manifest_hash": "b" * 64}))
     instant += 1.0
-    assert not cache.scope_denied("a" * 64, request)
+    assert not cache.scope_denied(evaluation)
     for i in range(2050):
-        cache.remember(str(i), request, Decision(reason="SCOPE_DENIED"))
+        cache.remember(evaluation.model_copy(update={"manifest_hash": str(i)}),
+                       Decision(reason="SCOPE_DENIED"))
     assert len(cache.denials) == 2048
-    assert not cache.scope_denied("0", request)
+    assert not cache.scope_denied(evaluation.model_copy(update={"manifest_hash": "0"}))
 
 
 def test_protocol_models_frozen_and_extra_forbidden() -> None:
@@ -707,14 +713,11 @@ def test_slow_authority_join_preserves_fresh_opa_window(
             first_policy_done.set()
         return result
 
-    def state(_: httpx.Request) -> httpx.Response:
+    def state(request: httpx.Request) -> httpx.Response:
         nonlocal now
         assert first_policy_done.wait(5)
         now = datetime.fromisoformat(joined)
-        return httpx.Response(
-            200, json={"state": "CONTROLLED_VALIDATION"},
-            headers={"X-Killswitch-Epoch": "0"},
-        )
+        return ready(request)
 
     monkeypatch.setattr(main, "check_rules", rules)
     app = create_app(manifest_dir=sandbox.directory, orchestrator_url="http://m2.invalid", opa_url=sandbox.opa,

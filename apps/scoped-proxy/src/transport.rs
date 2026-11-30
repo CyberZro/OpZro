@@ -41,7 +41,9 @@ use crate::{
     delivery::Outbox,
     deny,
     evidence_client::EvidenceClient,
-    policy_client::{BoundManifest, EvaluationError, PolicyClient, PolicyRequest},
+    policy_client::{
+        BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest,
+    },
     stop_response,
 };
 
@@ -203,7 +205,18 @@ struct Destination {
     host: String,
     port: u16,
     path: String,
+    path_and_query: String,
     url: reqwest::Url,
+}
+
+impl Destination {
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
 }
 
 fn bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
@@ -470,10 +483,33 @@ impl Transport {
         strip_hop_headers(&mut parts.headers);
         parts.headers.remove(header::HOST);
         parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove("x-security-assessment-id");
+        let policy_headers = canonical_headers(&parts.headers);
         parts.headers.insert(
             "x-security-assessment-id",
             HeaderValue::from_str(&id.to_string()).unwrap(),
         );
+        let authority = destination.authority();
+        let body_sha256 = format!("{:x}", Sha256::digest(&body));
+        let request_digest = exact_request_digest(
+            destination.url.scheme(),
+            &authority,
+            parts.method.as_str(),
+            &destination.path_and_query,
+            &policy_headers,
+            &body_sha256,
+        );
+        let phase_started = Instant::now();
+        let plan = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
+            result = Timing::measure_work(&timing, self.policy.active_plan(id)) => match result {
+                Ok(plan) => plan,
+                Err(EvaluationError::Denied(reason)) => return deny(StatusCode::FORBIDDEN, reason),
+                Err(EvaluationError::Unavailable) => return deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE"),
+            }
+        };
+        Timing::record(&timing, "state", phase_started);
         let phase_started = Instant::now();
         let ip = tokio::select! {
             biased;
@@ -525,12 +561,18 @@ impl Transport {
             ip,
             path: &destination.path,
             ts: &timestamp,
+            scheme: destination.url.scheme(),
+            authority: &authority,
+            path_and_query: &destination.path_and_query,
+            headers: policy_headers,
+            body_sha256: &body_sha256,
+            request_digest: &request_digest,
         };
         let phase_started = Instant::now();
         let reservation = tokio::select! {
             biased;
             () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
-            result = Timing::measure_work(&timing, self.policy.evaluate(&workspace.manifest, &policy_request)) => match result {
+            result = Timing::measure_work(&timing, self.policy.evaluate(&workspace.manifest, &plan, &policy_request)) => match result {
                 Ok(receipt) => receipt,
                 Err(EvaluationError::Denied(reason)) => return deny(StatusCode::FORBIDDEN, reason),
                 Err(EvaluationError::Unavailable) => return deny(StatusCode::SERVICE_UNAVAILABLE, "POLICY_UNAVAILABLE"),
@@ -543,7 +585,7 @@ impl Transport {
             () = self.breaker.wait_blocked(id) => Err(crate::policy_client::StateError::PreconditionFailed),
             result = Timing::measure_work(
                 &timing,
-                self.policy.check_epoch(id, reservation.killswitch_epoch),
+                self.policy.check_authority(id, &reservation),
             ) => result,
         };
         Timing::record(&timing, "killswitch_epoch", phase_started);
@@ -626,11 +668,7 @@ impl Transport {
         outbox_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Reply {
         let workspace = &self.workspaces[&id];
-        let authority = if destination.host.contains(':') {
-            format!("[{}]:{}", destination.host, destination.port)
-        } else {
-            format!("{}:{}", destination.host, destination.port)
-        };
+        let authority = destination.authority();
         headers.insert(header::HOST, HeaderValue::from_str(&authority).unwrap());
         headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         headers.insert(
@@ -931,22 +969,23 @@ pub fn target(authority: &str, default_port: u16) -> Result<TunnelTarget, &'stat
     }
     let authority: hyper::http::uri::Authority =
         authority.parse().map_err(|_| "INVALID_DESTINATION")?;
-    let host = authority
+    let mut host = authority
         .host()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    if host.parse::<IpAddr>().is_err()
-        && (host.len() > 253
-            || host.trim_end_matches('.').split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            }))
+    if let Ok(address) = host.parse::<IpAddr>() {
+        host = address.to_string();
+    } else if host.len() > 253
+        || host.trim_end_matches('.').split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
     {
         return Err("INVALID_DESTINATION");
     }
@@ -1046,6 +1085,7 @@ fn destination<B>(
         host: parsed.host,
         port: parsed.port,
         path: path.to_owned(),
+        path_and_query: path_and_query.to_owned(),
         url,
     })
 }
@@ -1090,6 +1130,44 @@ fn headers_size(headers: &HeaderMap) -> usize {
         .iter()
         .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
         .sum()
+}
+
+fn canonical_headers(headers: &HeaderMap) -> Vec<PolicyHeader> {
+    let mut names: Vec<_> = headers.keys().map(|name| name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut canonical = Vec::new();
+    for name in names {
+        let values = headers.get_all(name);
+        for value in values.iter() {
+            canonical.push(PolicyHeader {
+                name: name.to_owned(),
+                value_hex: hex(value.as_bytes()),
+            });
+        }
+    }
+    canonical
+}
+
+fn exact_request_digest(
+    scheme: &str,
+    authority: &str,
+    method: &str,
+    path_and_query: &str,
+    headers: &[PolicyHeader],
+    body_sha256: &str,
+) -> String {
+    let envelope = json!({
+        "authority": authority,
+        "body_sha256": body_sha256,
+        "headers": headers,
+        "method": method,
+        "path_and_query": path_and_query,
+        "scheme": scheme,
+    });
+    format!("{:x}", Sha256::digest(
+        serde_json::to_vec(&envelope).expect("bounded request envelope serializes")
+    ))
 }
 fn record_headers_hex(headers: &HeaderMap) -> Value {
     json!(
@@ -1156,6 +1234,61 @@ mod tests {
     }
 
     #[test]
+    fn exact_digest_binds_forwarded_request_components() {
+        let headers = vec![PolicyHeader {
+            name: "x-validation-mode".into(),
+            value_hex: "73616665".into(),
+        }];
+        let body = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let digest = exact_request_digest(
+            "https", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+        );
+        assert_eq!(
+            digest,
+            "f4deb9e73cdbfc5ccf21217287fddf64d7b57998a9f698b3e869010b5795646a"
+        );
+        for changed in [
+            exact_request_digest(
+                "http", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:8443", "POST", "/validate?case=1", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "PUT", "/validate?case=1", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "POST", "/validate?case=2", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "POST", "/validate?case=1", &[], body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "POST", "/validate?case=1", &headers,
+                &"11".repeat(32),
+            ),
+        ] {
+            assert_ne!(changed, digest);
+        }
+    }
+
+    #[test]
+    fn canonical_headers_sort_names_and_preserve_values() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-zeta", HeaderValue::from_static("first"));
+        headers.append("x-alpha", HeaderValue::from_static("safe"));
+        headers.append("x-zeta", HeaderValue::from_static("second"));
+        assert_eq!(
+            canonical_headers(&headers),
+            vec![
+                PolicyHeader { name: "x-alpha".into(), value_hex: "73616665".into() },
+                PolicyHeader { name: "x-zeta".into(), value_hex: "6669727374".into() },
+                PolicyHeader { name: "x-zeta".into(), value_hex: "7365636f6e64".into() },
+            ]
+        );
+    }
+
+    #[test]
     fn binds_authority_and_port_to_the_inspected_tunnel() {
         let bound = TunnelTarget {
             host: "localhost".into(),
@@ -1181,6 +1314,10 @@ mod tests {
         for authority in ["localhost:65536", "localhost:", "[::1]:65536", "[::1]:"] {
             assert!(target(authority, 80).is_err(), "{authority}");
         }
+        assert_eq!(
+            target("[2001:0db8:0:0:0:0:0:1]:443", 80).unwrap().host,
+            "2001:db8::1"
+        );
         assert!(target("localhost:abc", 80).is_err());
         assert!(target("user@localhost:80", 80).is_err());
     }
