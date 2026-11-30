@@ -24,7 +24,7 @@ An unknown engagement returns 404.
 
 For `AWAITING_HITL_GATE → CONTROLLED_VALIDATION`, select the plan from the
 engagement's plan listing. Compute its digest from the full returned object,
-including nulls and both stored approval records. A Python client can hash
+including `approved_action`, nulls, and both stored approval records. A Python client can hash
 the decoded plan object with the following expression.
 
 ```python
@@ -38,14 +38,25 @@ signature, resolves the ID within the same engagement, and holds a shared lock
 on the plan through the state update and ledger commit. A valid signature
 with an incomplete binding receives 422 `PLAN_BINDING_REQUIRED`. A missing
 plan receives 404 `PLAN_NOT_FOUND`. A stale digest receives 409
-`PLAN_HASH_MISMATCH`. A rejected event leaves the state and ledger intact.
+`PLAN_HASH_MISMATCH`; a plan without an exact action receives 422
+`PLAN_ACTION_REQUIRED`. A rejected event leaves the state and ledger intact.
 
 The frozen database uses a text plan key. ADR-0019 references the canonical
 lowercase, hyphenated UUID spelling of that key. Legacy text IDs remain
 listable. The signed row covers `engagement_id`, `id`, `blast_radius`,
-`approver_sig`, and `second_approver_sig`. Request text and expected response
-deltas in cockpit snapshots are outside the stored row. Ledger verification
-uses the historical event payload and needs no live plan lookup.
+`approved_action`, `approver_sig`, and `second_approver_sig`. The action binds
+scheme, normalized authority and explicit port, raw path and query, method,
+all end-to-end caller headers, body digest, expected response delta, execution
+count, expiry, and nonce. Stored approval signatures cover its canonical JSON.
+Once the transition commits, a database trigger makes the referenced plan row
+immutable. Ledger verification uses the historical event payload and needs no
+live plan lookup.
+
+While the engagement is in `CONTROLLED_VALIDATION`, `GET /state` also returns
+the current `approval` only when the stored row still hashes to the signed
+transition. M3 compares that action with M4's canonical live request before
+reserving capacity, and M4 checks the same plan identity again immediately
+before origin work.
 
 ## Audit delivery
 

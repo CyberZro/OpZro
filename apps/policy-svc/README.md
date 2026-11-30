@@ -13,9 +13,14 @@ manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
 snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
-results must allow before the reservation CAS. M2's response carries the latest
-durable halt/reset ledger epoch; the same Redis Lua operation that writes the
-reservation compares the mirrored active epoch. A changed or halted epoch
+results must allow before the reservation CAS. M2's response carries the exact
+hash-bound active plan and latest durable halt/reset ledger epoch. M3 recomputes
+the canonical request digest from M4's scheme, explicit authority and port,
+method, raw path and query, ordered end-to-end headers, and body digest, then
+compares every field with the approved action. The same Redis Lua operation
+that writes the reservation compares the mirrored active epoch, rejects the
+action expiry, and atomically increments the plan nonce's bounded execution
+count. A changed or halted epoch, mismatch, expired plan, or exhausted count
 therefore consumes no token or worker. State denial or failure takes precedence
 over the policy result, as before. An OPA query may therefore run
 during an eventual M2 denial;
@@ -39,11 +44,12 @@ Every return or error drains its own state-check future; no operation is left
 running after that request finishes. Authority task failures deny admission,
 and lifespan shutdown drains the executor before closing its HTTP clients.
 This overlaps independent I/O. The epoch CAS closes changes already mirrored to
-Redis; M4 separately compares the reservation epoch with M2's durable state
-after reservation, covering a committed transition whose publication is delayed.
+Redis; M4 separately compares the reservation epoch and plan identity with M2's
+durable state after reservation, covering both delayed stop publication and a
+new controlled-validation cycle before any origin work begins.
 
 The decision cache contains **only `SCOPE_DENIED`**, keyed by the exact manifest
-hash, method, host, IP, path and timestamp. It holds at most 2,048 entries for one
+hash, approved plan identity, request digest, method, host, IP, path and timestamp. It holds at most 2,048 entries for one
 second, under a process-local mutex. A changed manifest hash has a different key;
 file revocation or hash mismatch removes that manifest's entries. Cache hits
 still read Redis accounting, Redis time, M2 state, and the service clock. Denials
@@ -90,9 +96,12 @@ Matching retries return `committed` from the retained fingerprint, so an HTTP
 acknowledgement lost after Redis commit does not cause a second release or
 increment. Fingerprints live in `redops:policy:v1:<canonical-engagement>:settled`
 without expiry, separately from the outstanding-receipt hash. Both keys must be
-backed up, restored and archived together; durable Redis configuration remains
-an operational prerequisite. The legacy `complete` interface retains its
-existing duplicate-false behavior.
+backed up, restored and archived together. Exact-action execution counters live
+without expiry at `redops:approval:v1:<canonical-engagement>:<plan-nonce>` and
+belong to the same backup/restore set; losing or resetting those counters is not
+a supported recovery operation. Durable Redis configuration remains an
+operational prerequisite. The legacy `complete` interface retains its existing
+duplicate-false behavior.
 
 On observing a final 5xx, M4 immediately raises its admission barrier and
 records the local consecutive breaker once. It durably captures the final

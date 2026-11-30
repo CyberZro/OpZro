@@ -63,17 +63,22 @@ def transition_request(
 
 
 def seed_plan(db: psycopg.Connection, engagement: UUID) -> tuple[UUID, str]:
-    """Independently compute the digest of the exact five columns the signer reviews."""
+    """Independently compute the digest of the exact action-bearing plan row."""
     plan_id = uuid4()
-    approver = {"signer_id": "réviseur", "signature": Ed25519PrivateKey.generate().sign(plan_id.bytes).hex()}
+    action = {
+        "scheme": "https", "authority": "api.example.com:443", "method": "POST",
+        "path_and_query": "/validate?case=1", "headers": [],
+        "body_sha256": hashlib.sha256(b"").hexdigest(), "expected_delta": "A synthetic 204 response",
+        "max_executions": 1, "expires_at": "2099-01-01T00:00:00Z", "nonce": str(uuid4()),
+    }
     db.execute(
-        """INSERT INTO validation_plans (engagement_id, id, blast_radius, approver_sig)
+        """INSERT INTO validation_plans (engagement_id, id, blast_radius, approved_action)
            VALUES (%s, %s, 'READ_ONLY', %s::jsonb)""",
-        (engagement, str(plan_id), json.dumps(approver)),
+        (engagement, str(plan_id), json.dumps(action)),
     )
     plan = {
         "engagement_id": str(engagement), "id": str(plan_id), "blast_radius": "READ_ONLY",
-        "approver_sig": approver, "second_approver_sig": None,
+        "approved_action": action, "approver_sig": None, "second_approver_sig": None,
     }
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return plan_id, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -86,7 +91,14 @@ def assert_journal(
     """Compare API and committed DB data, independently recomputing every byte/hash."""
     state_response = client.get(f"/engagements/{engagement}/state")
     assert state_response.status_code == 200, state_response.text
-    assert state_response.json() == {"state": state.value}
+    authority = state_response.json()
+    assert authority["state"] == state.value
+    assert ("approval" in authority) is (state == EngagementState.CONTROLLED_VALIDATION)
+    if state == EngagementState.CONTROLLED_VALIDATION:
+        assert events[-1].approved_plan_id is not None
+        assert authority["approval"]["plan_id"] == str(events[-1].approved_plan_id)
+        assert authority["approval"]["plan_hash"] == events[-1].approved_plan_hash
+        assert authority["approval"]["action"]["path_and_query"] == "/validate?case=1"
     response = client.get(f"/engagements/{engagement}/ledger")
     assert response.status_code == 200, response.text
     records = [LedgerRecord.model_validate(row) for row in response.json()]
@@ -377,6 +389,33 @@ def test_plan_gate_rejections_preserve_state_and_ledger(urls: tuple[str, str]) -
                    (engagement, source, other, source))
         plan_id, plan_hash = seed_plan(db, engagement)
         foreign_id, foreign_hash = seed_plan(db, other)
+        actionless_id = uuid4()
+        db.execute(
+            "INSERT INTO validation_plans (engagement_id, id, blast_radius) VALUES (%s, %s, 'READ_ONLY')",
+            (engagement, str(actionless_id)),
+        )
+        actionless = {
+            "engagement_id": str(engagement), "id": str(actionless_id),
+            "blast_radius": "READ_ONLY",
+            "approver_sig": None, "second_approver_sig": None,
+        }
+        actionless_hash = hashlib.sha256(json.dumps(
+            actionless, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        untrusted_id, _ = seed_plan(db, engagement)
+        db.execute(
+            """UPDATE validation_plans SET approver_sig = %s::jsonb
+               WHERE engagement_id = %s AND id = %s""",
+            (json.dumps({"signer_id": "untrusted", "signature": "00" * 64}),
+             engagement, str(untrusted_id)),
+        )
+        untrusted_document = db.execute(
+            "SELECT to_jsonb(p) FROM validation_plans AS p WHERE engagement_id = %s AND id = %s",
+            (engagement, str(untrusted_id)),
+        ).fetchone()[0]
+        untrusted_hash = hashlib.sha256(json.dumps(
+            untrusted_document, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
 
     key = Ed25519PrivateKey.generate()
 
@@ -398,6 +437,8 @@ def test_plan_gate_rejections_preserve_state_and_ledger(urls: tuple[str, str]) -
         reject(approval(uuid4(), plan_hash), 404, "PLAN_NOT_FOUND")
         reject(approval(foreign_id, foreign_hash), 404, "PLAN_NOT_FOUND")
         reject(approval(plan_id, "0" * 64), 409, "PLAN_HASH_MISMATCH")
+        reject(approval(actionless_id, actionless_hash), 422, "PLAN_ACTION_REQUIRED")
+        reject(approval(untrusted_id, untrusted_hash), 403, "PLAN_APPROVAL_INVALID")
         reject(signed.model_copy(update={"approved_plan_hash": "1" * 64}), 403, "HUMAN_SIGNATURE_REQUIRED")
         reject(signed.model_copy(update={"approved_plan_id": foreign_id}), 403, "HUMAN_SIGNATURE_REQUIRED")
 
@@ -410,8 +451,8 @@ def test_plan_gate_rejections_preserve_state_and_ledger(urls: tuple[str, str]) -
         # A reviewer may have fetched and signed a snapshot before another writer amended the row.
         with psycopg.connect(database) as db:
             db.execute(
-                """UPDATE validation_plans SET approver_sig =
-                       jsonb_set(approver_sig, '{signer_id}', to_jsonb('changed-reviewer'::text))
+                """UPDATE validation_plans SET approved_action =
+                       jsonb_set(approved_action, '{expected_delta}', to_jsonb('changed'::text))
                    WHERE engagement_id = %s AND id = %s""", (engagement, str(plan_id)),
             )
         reject(signed, 409, "PLAN_HASH_MISMATCH")
@@ -434,7 +475,8 @@ def test_plan_row_protected_until_ledger_commit(urls: tuple[str, str]) -> None:
             record_review_transition(writer, engagement, event, {event.actor_id: key.public_key()})
             with pytest.raises(psycopg.errors.LockNotAvailable):
                 editor.execute(update, (engagement, str(plan_id)))
-        assert editor.execute(update, (engagement, str(plan_id))).rowcount == 1
+        with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState):
+            editor.execute(update, (engagement, str(plan_id)))
         receipt, = read_ledger(editor, engagement, 0)
         assert receipt.event == event
 

@@ -8,8 +8,11 @@ from uuid import UUID, uuid4
 
 from contracts.events import ActorType, AuditEvent, EngagementState, RecordedAuditEvent, TransitionEvent
 from contracts.ledger import LedgerRecord
+from contracts.plans import ActivePlan, ValidationPlan
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from psycopg import Connection
+from pydantic import ValidationError
 
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
 
@@ -57,6 +60,53 @@ def get_killswitch_control(
     return EngagementState(row[0]), int(row[1])
 
 
+def get_control_authority(
+    conn: Connection, engagement_id: UUID,
+) -> tuple[EngagementState, int, ActivePlan | None]:
+    """Return one snapshot of state, stop epoch, and the exact active plan."""
+    row = conn.execute(
+        """SELECT e.current_state,
+                  COALESCE((SELECT MAX(l.seq_id) FILTER (
+                      WHERE l.payload->>'to_state' = 'HALTED_KILLSWITCH'
+                         OR l.payload->>'from_state' = 'HALTED_KILLSWITCH')
+                    FROM immutable_audit_log AS l WHERE l.engagement_id = e.id), 0),
+                  approved.payload, to_jsonb(p)
+           FROM engagements AS e
+           LEFT JOIN LATERAL (
+               SELECT l.payload FROM immutable_audit_log AS l
+               WHERE l.engagement_id = e.id
+                 AND l.payload->>'to_state' = 'CONTROLLED_VALIDATION'
+               ORDER BY l.seq_id DESC LIMIT 1
+           ) AS approved ON TRUE
+           LEFT JOIN validation_plans AS p
+             ON p.engagement_id = e.id
+            AND p.id = approved.payload->>'approved_plan_id'
+           WHERE e.id = %s""",
+        (engagement_id,),
+    ).fetchone()
+    if row is None:
+        raise EngagementNotFound(engagement_id)
+    state, epoch, transition, document = EngagementState(row[0]), int(row[1]), row[2], row[3]
+    if state != EngagementState.CONTROLLED_VALIDATION:
+        return state, epoch, None
+    try:
+        plan_id = UUID(transition["approved_plan_id"])
+        plan_hash = transition["approved_plan_hash"]
+        plan = ValidationPlan.model_validate(document)
+    except (KeyError, TypeError, ValueError):
+        return state, epoch, None
+    if (
+        plan.id != str(plan_id)
+        or plan.engagement_id != str(engagement_id)
+        or plan.approved_action is None
+        or _hash_plan(document) != plan_hash
+    ):
+        return state, epoch, None
+    return state, epoch, ActivePlan(
+        plan_id=plan_id, plan_hash=plan_hash, action=plan.approved_action,
+    )
+
+
 def read_ledger(conn: Connection, engagement_id: UUID, since: int) -> list[LedgerRecord]:
     get_state(conn, engagement_id)
     rows = conn.execute(
@@ -80,7 +130,18 @@ def hash_record(previous_hash: str, event: TransitionEvent | RecordedAuditEvent)
     return hashlib.sha256(bytes.fromhex(previous_hash) + payload.encode("utf-8")).hexdigest()
 
 
-def _require_approved_plan(conn: Connection, engagement_id: UUID, event: TransitionEvent) -> None:
+def _hash_plan(document: object) -> str:
+    normalized = ValidationPlan.model_validate(document).model_dump(mode="json")
+    canonical = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _require_approved_plan(
+    conn: Connection, engagement_id: UUID, event: TransitionEvent,
+    trusted_keys: Mapping[str, Ed25519PublicKey],
+) -> None:
     if event.approved_plan_id is None or event.approved_plan_hash is None:
         raise TransitionDenied(Reason.PLAN_BINDING_REQUIRED, 422)
     # The frozen composite key uses text for the plan ID. Resolve the signed
@@ -92,12 +153,27 @@ def _require_approved_plan(conn: Connection, engagement_id: UUID, event: Transit
     ).fetchone()
     if row is None:
         raise TransitionDenied(Reason.PLAN_NOT_FOUND, 404)
-    # Lock the reviewed row through the state change and ledger commit. Hash
-    # every column, including both approval records and any explicit nulls.
-    canonical = json.dumps(row[0], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                           allow_nan=False).encode("utf-8")
-    if hashlib.sha256(canonical).hexdigest() != event.approved_plan_hash:
+    try:
+        plan = ValidationPlan.model_validate(row[0])
+    except ValidationError as exc:
+        raise TransitionDenied(Reason.PLAN_APPROVAL_INVALID, 422) from exc
+    # Normalize through the wire contract before hashing so the operator's
+    # listed plan and PostgreSQL's JSON representation have identical bytes.
+    # The database trigger keeps this exact row immutable after ledger append.
+    if _hash_plan(plan) != event.approved_plan_hash:
         raise TransitionDenied(Reason.PLAN_HASH_MISMATCH, 409)
+    if plan.approved_action is None:
+        raise TransitionDenied(Reason.PLAN_ACTION_REQUIRED, 422)
+    for approval in (plan.approver_sig, plan.second_approver_sig):
+        if approval is None:
+            continue
+        key = trusted_keys.get(approval.signer_id)
+        try:
+            if key is None:
+                raise InvalidSignature
+            key.verify(bytes.fromhex(approval.signature), plan.approved_action.canonical_envelope())
+        except (InvalidSignature, ValueError) as exc:
+            raise TransitionDenied(Reason.PLAN_APPROVAL_INVALID, 403) from exc
 
 
 def _lock_engagement(conn: Connection, engagement_id: UUID) -> EngagementState:
@@ -178,7 +254,7 @@ def record_review_transition(
             raise TransitionDenied(Reason.EVENT_REPLAY, 409)
         if event.to_state == EngagementState.CONTROLLED_VALIDATION:
             # The graph admits this target only from AWAITING_HITL_GATE.
-            _require_approved_plan(conn, engagement_id, event)
+            _require_approved_plan(conn, engagement_id, event, trusted_keys)
         previous = _tail_hash(conn, engagement_id) or GENESIS_HASH
         digest = hash_record(previous, event)
         conn.execute(
