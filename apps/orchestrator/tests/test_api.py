@@ -95,6 +95,20 @@ def ledger(client: TestClient, engagement_id: UUID, since: int = 0) -> list[Ledg
     return [LedgerRecord.model_validate(row) for row in response.json()]
 
 
+def test_existing_controlled_engagement_is_paused_without_changing_review_state(
+    client: TestClient, service_urls: tuple[str, str],
+) -> None:
+    owner, = engagements(service_urls[0], [EngagementState.CONTROLLED_VALIDATION])
+    path = f"/engagements/{owner}"
+    assert client.get(path + "/state").json() == {"state": "CONTROLLED_VALIDATION"}
+    for engagement_id in (owner, uuid4()):
+        paused = client.get(f"/engagements/{engagement_id}/validation-admission")
+        assert paused.status_code == 423
+        assert paused.json() == {"reason": "ACTIVE_VALIDATION_PAUSED"}
+        assert paused.headers["Cache-Control"] == "no-store"
+    assert ledger(client, owner) == []
+
+
 def test_unknown_engagement(client: TestClient) -> None:
     path = f"/engagements/{uuid4()}"
     assert client.get(f"{path}/state").status_code == 404

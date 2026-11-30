@@ -91,7 +91,7 @@ def decision(response: httpx.Response, expected: bool) -> None:
 
 
 def ready(request: httpx.Request) -> httpx.Response:
-    assert request.method == "GET" and request.url.path.endswith("/state")
+    assert request.method == "GET" and request.url.path.endswith("/validation-admission")
     return httpx.Response(
         200, json={"state": "CONTROLLED_VALIDATION"},
         headers={"X-Killswitch-Epoch": "0"},
@@ -168,6 +168,22 @@ def sandbox(
                 redis.delete(*sandbox.created_keys)
 
 
+def test_admission_pause_prevents_reservation_even_for_an_allowed_manifest(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    key = sandbox.store._key(engagement)
+    before = sandbox.store.redis.dump(key)
+
+    def paused(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
+        return httpx.Response(423, json={"reason": "ACTIVE_VALIDATION_PAUSED"})
+
+    with sandbox.service(state=paused) as client:
+        response = client.post("/evaluate", json=envelope(digest))
+        decision(response, False)
+        assert response.json()["reason"] == "ACTIVE_VALIDATION_PAUSED"
+    assert sandbox.store.redis.dump(key) == before
+
+
 def test_evaluate_requires_m4_auth_before_policy_dependencies(
     sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,7 +218,7 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
 
     def fixture_state(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/engagements/{engagement}/state"
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
         return ready(request)
 
     with sandbox.service(state=fixture_state) as client:

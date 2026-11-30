@@ -375,7 +375,7 @@ impl PolicyClient {
             reason: String,
         }
         let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/state"));
+        url.set_path(&format!("/engagements/{id}/validation-admission"));
         let response = self
             .http
             .get(url)
@@ -384,6 +384,7 @@ impl PolicyClient {
             .map_err(|_| StateError::Unavailable)?;
         match response.status() {
             StatusCode::OK => (),
+            StatusCode::LOCKED => return Err(StateError::PreconditionFailed),
             StatusCode::NOT_FOUND => {
                 return match read_json::<Missing>(response).await {
                     Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
@@ -414,19 +415,26 @@ impl PolicyClient {
     /// Read the durable M2 state together with its halt/reset ledger epoch.
     /// Missing, duplicated, or malformed epoch metadata cannot authorize egress.
     pub async fn control_state(&self, id: Uuid) -> Result<ControlState, StateError> {
+        self.read_control(id, "state").await
+    }
+
+    async fn read_control(&self, id: Uuid, resource: &str) -> Result<ControlState, StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StateResponse {
             state: String,
         }
         let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/state"));
+        url.set_path(&format!("/engagements/{id}/{resource}"));
         let response = self
             .http
             .get(url)
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
+        if response.status() == StatusCode::LOCKED {
+            return Err(StateError::PreconditionFailed);
+        }
         if response.status() != StatusCode::OK {
             return Err(StateError::Unavailable);
         }
@@ -462,7 +470,7 @@ impl PolicyClient {
     /// Confirm that M3's exact reservation epoch is still active immediately
     /// before M4 starts origin work.
     pub async fn check_epoch(&self, id: Uuid, expected: u64) -> Result<(), StateError> {
-        let control = self.control_state(id).await?;
+        let control = self.read_control(id, "validation-admission").await?;
         if control.state == "CONTROLLED_VALIDATION" && control.killswitch_epoch == expected {
             Ok(())
         } else {

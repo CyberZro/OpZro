@@ -280,7 +280,7 @@ async fn gates_before_lock_and_after_halt_or_closure() {
         );
         let call = calls.recv().await.unwrap();
         assert_eq!(call.method, hyper::Method::GET);
-        assert_eq!(call.path, format!("/engagements/{ID}/state"));
+        assert_eq!(call.path, format!("/engagements/{ID}/validation-admission"));
     }
 }
 
@@ -313,6 +313,17 @@ async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
 }
 
 #[tokio::test]
+async fn pause_invalidates_an_in_flight_reservation_before_origin_work() {
+    let (origin, mut calls) = service(StatusCode::LOCKED, String::new(), &[]).await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    assert_eq!(
+        client.check_epoch(Uuid::parse_str(ID).unwrap(), 0).await,
+        Err(StateError::PreconditionFailed)
+    );
+    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/validation-admission"));
+}
+
+#[tokio::test]
 async fn final_epoch_check_rejects_changed_control() {
     let (origin, mut calls) = service(
         StatusCode::OK,
@@ -325,7 +336,7 @@ async fn final_epoch_check_rejects_changed_control() {
         client.check_epoch(Uuid::parse_str(ID).unwrap(), 1).await,
         Err(StateError::PreconditionFailed)
     );
-    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/state"));
+    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/validation-admission"));
 }
 
 #[tokio::test]

@@ -149,7 +149,7 @@ impl Gateway {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line, format!("GET /engagements/{ID}/state HTTP/1.1\r\n"));
+        assert_eq!(line, format!("GET /engagements/{ID}/validation-admission HTTP/1.1\r\n"));
         loop {
             line.clear();
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
@@ -220,6 +220,20 @@ async fn read_reply(mut stream: TcpStream) -> (u16, Value) {
         .parse()
         .unwrap();
     (code, serde_json::from_str(body).unwrap())
+}
+
+#[tokio::test]
+async fn paused_admission_refuses_http_and_connect_before_any_downstream_call() {
+    timeout(SETUP, async {
+        let gateway = Gateway::start().await;
+        for connect in [false, true] {
+            let caller = gateway.request(connect, &[ID]).await;
+            let mut authority = gateway.state_call().await;
+            authority.write_all(b"HTTP/1.1 423 Locked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert_eq!(read_reply(caller).await.0, 412);
+        }
+        gateway.assert_no_downstream_call().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]

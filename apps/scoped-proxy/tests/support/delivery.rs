@@ -176,7 +176,7 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body, drop_ack, hold) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
-                    "state" if wire.line.contains("/state ") => {
+                    "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
                         headers.push(("X-Killswitch-Epoch", "0".into()));
                         (
                             200,

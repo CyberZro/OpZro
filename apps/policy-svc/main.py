@@ -664,7 +664,9 @@ def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | in
     if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
         return Decision(reason="INVALID_ENGAGEMENT_ID")
     try:
-        answer = orchestrator.get(f"/engagements/{engagement_id}/state")
+        answer = orchestrator.get(f"/engagements/{engagement_id}/validation-admission")
+        if answer.status_code == 423:
+            return Decision(reason="ACTIVE_VALIDATION_PAUSED")
         answer.raise_for_status()
         state = strict_json(answer.content)
     except (httpx.HTTPError, ValueError):

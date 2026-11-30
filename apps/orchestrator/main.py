@@ -239,6 +239,14 @@ def create_app(
             pass
         return StateResponse(state=current)
 
+    @app.get("/engagements/{id}/validation-admission", status_code=423)
+    def validation_admission(id: UUID) -> JSONResponse:
+        """No stored approval binds both the exact request and the locked RoE."""
+        return JSONResponse(
+            status_code=423, content={"reason": "ACTIVE_VALIDATION_PAUSED"},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
                since: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0) -> list[LedgerRecord]:
