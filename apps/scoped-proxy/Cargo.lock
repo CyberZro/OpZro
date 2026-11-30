@@ -986,6 +986,7 @@ dependencies = [
  "rcgen",
  "redis",
  "reqwest",
+ "ring",
  "rustls-pemfile",
  "serde",
  "serde_json",

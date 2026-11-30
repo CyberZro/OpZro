@@ -13,6 +13,7 @@ pub struct PolicyClient {
     orchestrator: Url,
     policy: Url,
     audit_authorization: Option<reqwest::header::HeaderValue>,
+    killswitch_authorization: Option<reqwest::header::HeaderValue>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +33,34 @@ pub enum StateError {
 pub enum EvaluationError {
     Denied(String),
     Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub id: Uuid,
+    pub killswitch_epoch: u64,
+    pub plan: PlanBinding,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ControlState {
+    state: String,
+    pub killswitch_epoch: u64,
+    approval: Option<PlanBinding>,
+}
+
+impl ControlState {
+    pub fn halted(&self) -> bool {
+        self.state == "HALTED_KILLSWITCH"
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct PlanBinding {
+    #[serde(rename = "plan_id")]
+    pub id: Uuid,
+    #[serde(rename = "plan_hash")]
+    pub hash: String,
 }
 
 /// These fields refer to the exact raw manifest whose digest selects M3's
@@ -79,6 +108,10 @@ impl BoundManifest {
         self.engagement_id
     }
 
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub fn breaker_threshold(&self) -> NonZeroU64 {
         self.breaker_threshold
     }
@@ -91,6 +124,25 @@ pub struct PolicyRequest<'a> {
     pub ip: IpAddr,
     pub path: &'a str,
     pub ts: &'a str,
+    pub scheme: &'a str,
+    pub authority: &'a str,
+    pub path_and_query: &'a str,
+    pub headers: Vec<PolicyHeader>,
+    pub body_sha256: &'a str,
+    pub request_digest: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PolicyHeader {
+    pub name: String,
+    pub value_hex: String,
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn service_origin(value: &str) -> Result<Url, &'static str> {
@@ -109,7 +161,9 @@ fn service_origin(value: &str) -> Result<Url, &'static str> {
 }
 
 async fn read_json<T: DeserializeOwned>(mut response: Response) -> Option<T> {
-    const MAX_BODY: usize = 8 * 1024;
+    // Active plan responses can contain the proxy's complete 64 KiB header
+    // envelope encoded as hexadecimal plus review metadata.
+    const MAX_BODY: usize = 256 * 1024;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if chunk.len() > MAX_BODY - body.len() {
@@ -136,6 +190,7 @@ impl PolicyClient {
             orchestrator,
             policy,
             audit_authorization: None,
+            killswitch_authorization: None,
         })
     }
 
@@ -147,6 +202,17 @@ impl PolicyClient {
             .map_err(|_| "invalid M4 audit credential")?;
         authorization.set_sensitive(true);
         self.audit_authorization = Some(authorization);
+        Ok(self)
+    }
+
+    pub fn with_killswitch_token(mut self, token: &str) -> Result<Self, &'static str> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid M4 killswitch credential");
+        }
+        let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "invalid M4 killswitch credential")?;
+        authorization.set_sensitive(true);
+        self.killswitch_authorization = Some(authorization);
         Ok(self)
     }
 
@@ -164,7 +230,7 @@ impl PolicyClient {
     }
 
     /// A matching 202 proves M2's durable outbox accepted this exact immutable
-    /// event. Existing opaque rejection callers keep synchronous ledger proof.
+    /// event for idempotent background delivery to the ledger.
     pub async fn audit_event_durable(
         &self,
         engagement_id: Uuid,
@@ -331,12 +397,21 @@ impl PolicyClient {
         Ok(committed)
     }
 
-    /// This checks invariant 3 only. M3 separately enforces active validation.
-    pub async fn check_state(&self, id: Uuid) -> Result<(), StateError> {
+    /// Check invariant 3 and bind every post-lock admission to M2's active RoE.
+    /// CONTROLLED_VALIDATION stays closed until the active-validation pause is
+    /// removed by a separately reviewed architecture change.
+    pub async fn check_state(
+        &self,
+        id: Uuid,
+        expected_manifest_hash: Option<&str>,
+    ) -> Result<(), StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StateResponse {
             state: String,
+            roe_manifest_hash: Option<String>,
+            #[serde(rename = "approval")]
+            _approval: Option<serde_json::Value>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -344,15 +419,22 @@ impl PolicyClient {
             reason: String,
         }
         let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/state"));
+        url.set_path(&format!("/engagements/{id}/authority"));
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
+        url.set_path(&format!("/engagements/{id}/validation-admission"));
         let response = self
             .http
             .get(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
         match response.status() {
             StatusCode::OK => (),
+            StatusCode::LOCKED => return Err(StateError::PreconditionFailed),
             StatusCode::NOT_FOUND => {
                 return match read_json::<Missing>(response).await {
                     Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
@@ -372,11 +454,122 @@ impl PolicyClient {
             | "DISCOVERY_PASSIVE"
             | "ANALYTICAL_TRIAGE"
             | "AWAITING_HITL_GATE"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION"
+                if expected_manifest_hash.is_some()
+                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
+            {
+                Ok(())
+            }
+            "CONTROLLED_VALIDATION"
+                if expected_manifest_hash.is_some()
+                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
+            {
+                Err(StateError::PreconditionFailed)
+            }
+            "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
             | "CONTROLLED_VALIDATION"
             | "EVIDENCE_VERIFICATION"
             | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION" => Ok(()),
+            | "RETEST_VERIFICATION" => Err(StateError::Unavailable),
             _ => Err(StateError::Unavailable),
+        }
+    }
+
+    /// Read the durable M2 state together with its halt/reset ledger epoch.
+    /// Missing, duplicated, or malformed epoch metadata cannot authorize egress.
+    pub async fn control_state(&self, id: Uuid) -> Result<ControlState, StateError> {
+        self.read_control(id, "state").await
+    }
+
+    async fn read_control(&self, id: Uuid, resource: &str) -> Result<ControlState, StateError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StateResponse {
+            state: String,
+            approval: Option<PlanBinding>,
+        }
+        let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/{resource}"));
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| StateError::Unavailable)?;
+        if response.status() == StatusCode::LOCKED {
+            return Err(StateError::PreconditionFailed);
+        }
+        if response.status() != StatusCode::OK {
+            return Err(StateError::Unavailable);
+        }
+        let mut epochs = response.headers().get_all("X-Killswitch-Epoch").iter();
+        let epoch = epochs
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value <= i64::MAX as u64);
+        if epochs.next().is_some() {
+            return Err(StateError::Unavailable);
+        }
+        let state: StateResponse = read_json(response).await.ok_or(StateError::Unavailable)?;
+        match state.state.as_str() {
+            "INIT_SCOPING"
+            | "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
+            | "CONTROLLED_VALIDATION"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION"
+            | "COMPLETED_ARCHIVED"
+            | "HALTED_KILLSWITCH" => Ok(ControlState {
+                state: state.state,
+                killswitch_epoch: epoch.ok_or(StateError::Unavailable)?,
+                approval: state.approval.filter(|plan| valid_sha256(&plan.hash)),
+            }),
+            _ => Err(StateError::Unavailable),
+        }
+    }
+
+    /// Resolve the exact immutable plan that M2 currently associates with the
+    /// controlled-validation state. M3 independently checks the same binding.
+    pub async fn active_plan(&self, id: Uuid) -> Result<PlanBinding, EvaluationError> {
+        let control = self
+            .control_state(id)
+            .await
+            .map_err(|_| EvaluationError::Unavailable)?;
+        if control.state != "CONTROLLED_VALIDATION" {
+            return Err(EvaluationError::Denied("STATE_DENIED".into()));
+        }
+        control
+            .approval
+            .ok_or_else(|| EvaluationError::Denied("PLAN_BINDING_REQUIRED".into()))
+    }
+
+    /// Confirm that M3's exact reservation epoch is still active immediately
+    /// before M4 starts origin work.
+    pub async fn check_authority(
+        &self,
+        id: Uuid,
+        expected: &Reservation,
+    ) -> Result<(), StateError> {
+        let control = self.control_state(id).await?;
+        if control.state == "CONTROLLED_VALIDATION"
+            && control.killswitch_epoch == expected.killswitch_epoch
+            && control.approval.as_ref() == Some(&expected.plan)
+        {
+    pub async fn check_epoch(&self, id: Uuid, expected: u64) -> Result<(), StateError> {
+        let control = self.read_control(id, "validation-admission").await?;
+        if control.state == "CONTROLLED_VALIDATION" && control.killswitch_epoch == expected {
+            Ok(())
+        } else {
+            Err(StateError::PreconditionFailed)
         }
     }
 
@@ -392,11 +585,16 @@ impl PolicyClient {
             _ledger_hash: Option<String>,
             notification_published: bool,
         }
+        let authorization = self
+            .killswitch_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
         let mut url = self.orchestrator.clone();
         url.set_path(&format!("/engagements/{id}/killswitch"));
         let response = self
             .http
             .post(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
@@ -414,16 +612,19 @@ impl PolicyClient {
         }
     }
 
-    /// The returned UUID belongs to exactly one admission. Do not retry this
-    /// operation on timeout or use it to probe policy availability.
+    /// The returned receipt and epoch belong to exactly one admission. Do not
+    /// retry this operation on timeout or use it to probe policy availability.
     pub async fn evaluate(
         &self,
         manifest: &BoundManifest,
+        plan: &PlanBinding,
         request: &PolicyRequest<'_>,
-    ) -> Result<Uuid, EvaluationError> {
+    ) -> Result<Reservation, EvaluationError> {
         #[derive(Serialize)]
         struct Evaluation<'a> {
             manifest_hash: &'a str,
+            approved_plan_id: Uuid,
+            approved_plan_hash: &'a str,
             request: &'a PolicyRequest<'a>,
         }
         #[derive(Deserialize)]
@@ -444,6 +645,8 @@ impl PolicyClient {
             .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .json(&Evaluation {
                 manifest_hash: &manifest.digest,
+                approved_plan_id: plan.id,
+                approved_plan_hash: &plan.hash,
                 request,
             })
             .send()
@@ -459,6 +662,28 @@ impl PolicyClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| Uuid::parse_str(v).ok());
         let duplicate = receipts.next().is_some();
+        let mut epochs = response
+            .headers()
+            .get_all("X-Policy-Killswitch-Epoch")
+            .iter();
+        let epoch = epochs
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value <= i64::MAX as u64);
+        let duplicate_epoch = epochs.next().is_some();
+        let mut plan_ids = response.headers().get_all("X-Policy-Plan-ID").iter();
+        let response_plan_id = plan_ids
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let duplicate_plan_id = plan_ids.next().is_some();
+        let mut plan_hashes = response.headers().get_all("X-Policy-Plan-Hash").iter();
+        let response_plan_hash = plan_hashes
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| valid_sha256(value));
+        let duplicate_plan_hash = plan_hashes.next().is_some();
         let decision: Decision = read_json(response)
             .await
             .ok_or(EvaluationError::Unavailable)?;
@@ -479,9 +704,20 @@ impl PolicyClient {
             }
             return Err(EvaluationError::Denied(decision.reason));
         }
-        if status != StatusCode::OK || duplicate {
+        if status != StatusCode::OK
+            || duplicate
+            || duplicate_epoch
+            || duplicate_plan_id
+            || duplicate_plan_hash
+            || response_plan_id != Some(plan.id)
+            || response_plan_hash != Some(plan.hash.as_str())
+        {
             return Err(EvaluationError::Unavailable);
         }
-        receipt.ok_or(EvaluationError::Unavailable)
+        Ok(Reservation {
+            id: receipt.ok_or(EvaluationError::Unavailable)?,
+            killswitch_epoch: epoch.ok_or(EvaluationError::Unavailable)?,
+            plan: plan.clone(),
+        })
     }
 }

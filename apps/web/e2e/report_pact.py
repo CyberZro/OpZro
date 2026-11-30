@@ -33,7 +33,7 @@ globalThis.fetch = (path, options) => {
 const report = await renderReport(ready);
 assert.equal(report.pdf.filename, `${ready}.pdf`);
 assert.equal(report.docx.filename, `${ready}.docx`);
-assert.equal(report.ledgerExcerpt.length, 1);
+assert.equal(report.ledgerExcerpt.length, 3);
 await assert.rejects(renderReport(pending), { status: 409, reason: 'REPORT_FINDINGS_NOT_FINAL' });
 """
 
@@ -49,24 +49,40 @@ def document(owner: str, extension: str, media_type: str, data: bytes) -> dict[s
 
 def receipt(owner: str) -> dict[str, object]:
     timestamp = "2026-01-01T12:00:00Z"
+    digest = match.regex("a" * 64, regex=DIGEST)
+    events = [
+        ("SYSTEM", "scoped-proxy", "PROXY_REQUEST_COMPLETED",
+         {"evidence_sha256": digest, "evidence_acknowledged": True}),
+        ("SYSTEM", "scoped-proxy", "FINDING_EVIDENCE_LINKED",
+         {"engagement_id": owner, "finding_id": "m10-report-finding", "evidence_sha256": digest,
+          "evidence_purpose": "FINDING_VALIDATION", "capture_event_id": match.string("capture-id"),
+          "evidence_acknowledged": True}),
+        ("HUMAN_OPERATOR", "m10-fixture-operator", "finding.status_changed",
+         {"finding_id": "m10-report-finding", "from_status": "HYPOTHESIS",
+          "to_status": "CONFIRMED", "evidence_sha256": digest,
+          "evidence_record_hash": match.regex("b" * 64, regex=DIGEST)}),
+    ]
     return {
         "engagement_id": owner,
         "manifest_hash": match.regex("a" * 64, regex=DIGEST),
         "roe_signature_hash": match.regex("b" * 64, regex=DIGEST),
-        "ledger_excerpt": [{
-            "seq_id": match.integer(1),
-            "prev_record_hash": match.regex("0" * 64, regex=DIGEST),
-            "record_hash": match.regex("c" * 64, regex=DIGEST),
-            "event": {
-                "event_id": match.string("fixture-event"),
-                "engagement_id": owner,
-                "actor_kind": "SYSTEM",
-                "actor_id": "scoped-proxy",
-                "event_type": "EVIDENCE_FIXTURE",
-                "occurred_at": match.regex(timestamp, regex=TIMESTAMP),
-                "payload": {"synthetic": True},
-            },
-        }],
+        "ledger_excerpt": [
+            {
+                "seq_id": match.integer(index),
+                "prev_record_hash": match.regex(f"{index-1:064x}", regex=DIGEST),
+                "record_hash": match.regex(f"{index:064x}", regex=DIGEST),
+                "event": {
+                    "event_id": match.string(f"fixture-event-{index}"),
+                    "engagement_id": owner,
+                    "actor_kind": actor_kind,
+                    "actor_id": actor_id,
+                    "event_type": event_type,
+                    "occurred_at": match.regex(timestamp, regex=TIMESTAMP),
+                    "payload": payload,
+                },
+            }
+            for index, (actor_kind, actor_id, event_type, payload) in enumerate(events, 1)
+        ],
         "teardown_receipt": {
             "engagement_id": owner,
             "completed_at": match.regex(timestamp, regex=TIMESTAMP),
