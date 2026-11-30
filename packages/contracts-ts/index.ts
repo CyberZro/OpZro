@@ -20,6 +20,7 @@ export type Contract =
   | ValidationPlan
   | ApprovedAction
   | ApprovedHeader;
+  | ActivePlan;
 export type EngagementState =
   | "INIT_SCOPING"
   | "ROE_LOCKED"
@@ -47,6 +48,7 @@ export interface Engagement {
   current_state?: EngagementState;
   roe_manifest?: RoeManifest | null;
   roe_signature_hash?: string | null;
+  active_roe_manifest_hash?: string | null;
 }
 export interface RoeManifest {
   manifest_urn: "urn:secops:roe:v1";
@@ -93,6 +95,7 @@ export interface TransitionEvent {
   hitl_signature?: Ed25519Signature | null;
   approved_plan_id?: string | null;
   approved_plan_hash?: string | null;
+  roe_manifest_hash?: string | null;
 }
 export interface Ed25519Signature {
   signer_id: string;
@@ -188,4 +191,9 @@ export interface ApprovedAction {
 export interface ApprovedHeader {
   name: string;
   value_hex: string;
+}
+export interface ActivePlan {
+  plan_id: string;
+  plan_hash: string;
+  action: ApprovedAction;
 }

@@ -1,6 +1,6 @@
 //! Bounded, fsync-backed write-ahead evidence outbox. A socket may only be
-//! opened after `begin`; responses require `finish`. Remote outages retain
-//! records and reservations rather than silently losing the tee.
+//! opened after `begin`; responses require `finish`, and tunnel rejections are
+//! retained before denial or close. Remote outages never discard accepted work.
 use crate::{evidence_client::EvidenceClient, policy_client::PolicyClient};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,27 @@ pub const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug)]
 pub struct OutboxUnavailable;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RejectionPhase {
+    #[serde(rename = "before_200")]
+    Before200,
+    #[serde(rename = "after_200")]
+    After200,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectionDelivery {
+    pub phase: RejectionPhase,
+    pub reason: String,
+    pub prefix_hex: String,
+    pub evidence_sha256: String,
+    #[serde(default)]
+    pub evidence_acknowledged: bool,
+    #[serde(default)]
+    pub audit_acknowledged: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -38,6 +59,8 @@ pub struct Record {
     pub settled: bool,
     pub event_type: String,
     pub audit_payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<RejectionDelivery>,
 }
 struct State {
     records: HashMap<Uuid, Arc<Record>>,
@@ -56,6 +79,11 @@ struct DeliveryState {
 struct DeliveryClaim {
     record: Arc<Record>,
     handed_off: bool,
+}
+#[derive(Clone, Copy)]
+enum RejectionAcknowledgement {
+    Evidence,
+    Audit,
 }
 struct Inner {
     dir: PathBuf,
@@ -102,7 +130,11 @@ fn atomic_write(dir: &Path, record: &Record) -> io::Result<()> {
 
 impl Outbox {
     pub fn from_environment() -> Result<Option<Self>, &'static str> {
-        let Some(path) = env::var_os("SCOPED_PROXY_OUTBOX_DIR") else {
+        Self::from_environment_variable("SCOPED_PROXY_OUTBOX_DIR")
+    }
+
+    pub fn from_environment_variable(name: &str) -> Result<Option<Self>, &'static str> {
+        let Some(path) = env::var_os(name) else {
             return Ok(None);
         };
         let number = |name: &str, default: usize| -> Result<usize, &'static str> {
@@ -205,22 +237,24 @@ impl Outbox {
             if record.event_id != id || !record.valid() {
                 return Err("invalid outbox identity or status");
             }
-            if !reservations.insert((record.engagement_id, record.reservation)) {
-                return Err("duplicate outbox reservation");
-            }
-            if record.artifact.is_none() {
-                record.complete(None, None, "CRASH_RECOVERY");
-                atomic_write(&dir, &record).map_err(|_| "cannot recover outbox intent")?;
-            }
-            if record.status.is_none() {
-                blocked.insert(record.engagement_id);
-            } else if !record.settled {
-                recovering.insert(record.engagement_id);
-                if record.status.is_some_and(|s| s >= 500) {
-                    pending_5xx
-                        .entry(record.engagement_id)
-                        .or_default()
-                        .insert(record.reservation);
+            if record.rejection.is_none() {
+                if !reservations.insert((record.engagement_id, record.reservation)) {
+                    return Err("duplicate outbox reservation");
+                }
+                if record.artifact.is_none() {
+                    record.complete(None, None, "CRASH_RECOVERY");
+                    atomic_write(&dir, &record).map_err(|_| "cannot recover outbox intent")?;
+                }
+                if record.status.is_none() {
+                    blocked.insert(record.engagement_id);
+                } else if !record.settled {
+                    recovering.insert(record.engagement_id);
+                    if record.status.is_some_and(|s| s >= 500) {
+                        pending_5xx
+                            .entry(record.engagement_id)
+                            .or_default()
+                            .insert(record.reservation);
+                    }
                 }
             }
             records.insert(id, Arc::new(record));
@@ -304,6 +338,7 @@ impl Outbox {
             settled: false,
             event_type: String::new(),
             audit_payload: Value::Null,
+            rejection: None,
         };
         let id = record.event_id;
         let this = self.clone();
@@ -330,6 +365,87 @@ impl Outbox {
                 .insert(id, Arc::new(record));
             slot.forget();
             Ok(id)
+        })
+        .await
+        .map_err(|_| OutboxUnavailable)?
+    }
+
+    /// Fsync a complete rejection before the caller returns a denial or closes
+    /// an acknowledged CONNECT. The diagnostic ID is also M2's idempotency key.
+    pub async fn enqueue_tunnel_rejection(
+        &self,
+        engagement_id: Uuid,
+        diagnostic_id: Uuid,
+        phase: RejectionPhase,
+        reason: &str,
+        prefix_hex: String,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), OutboxUnavailable> {
+        let artifact = json!({
+            "diagnostic_id": diagnostic_id,
+            "engagement_id": engagement_id,
+            "reason": reason,
+            "prefix_hex": prefix_hex,
+        })
+        .to_string();
+        let evidence_sha256 = format!("{:x}", Sha256::digest(artifact.as_bytes()));
+        let record = Record {
+            event_id: diagnostic_id,
+            engagement_id,
+            // Rejections have no M3 reservation. Keeping the diagnostic ID in
+            // this legacy field preserves the on-disk schema without inventing
+            // a policy settlement.
+            reservation: diagnostic_id,
+            request: Value::Null,
+            artifact: Some(artifact),
+            status: None,
+            settled: false,
+            event_type: "TUNNEL_REJECTED".into(),
+            audit_payload: json!({
+                "reason": reason,
+                "phase": phase,
+                "prefix_hex": prefix_hex,
+                "evidence_sha256": evidence_sha256,
+            }),
+            rejection: Some(RejectionDelivery {
+                phase,
+                reason: reason.into(),
+                prefix_hex,
+                evidence_sha256,
+                evidence_acknowledged: false,
+                audit_acknowledged: false,
+            }),
+        };
+        if !record.valid() {
+            return Err(OutboxUnavailable);
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = this.0.writer.lock().unwrap();
+            let state = this.0.state.lock().unwrap();
+            if !this.0.healthy.load(Ordering::Acquire)
+                || state.records.len() >= this.0.capacity
+                || state.records.contains_key(&diagnostic_id)
+                || state.blocked.contains(&engagement_id)
+                || state.recovering.contains(&engagement_id)
+                || state.pending_5xx.contains_key(&engagement_id)
+            {
+                return Err(OutboxUnavailable);
+            }
+            drop(state);
+            atomic_write(&this.0.dir, &record).map_err(|_| {
+                this.0.healthy.store(false, Ordering::Release);
+                OutboxUnavailable
+            })?;
+            this.0
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .insert(diagnostic_id, Arc::new(record));
+            slot.forget();
+            this.0.changed.notify_waiters();
+            Ok(())
         })
         .await
         .map_err(|_| OutboxUnavailable)?
@@ -377,7 +493,8 @@ impl Outbox {
             .records
             .values()
             .filter(|r| {
-                r.artifact.is_some()
+                r.rejection.is_none()
+                    && r.artifact.is_some()
                     && r.status.is_some()
                     && !r.settled
                     && !state.settled.contains(&r.event_id)
@@ -422,17 +539,19 @@ impl Outbox {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let _writer = this.0.writer.lock().unwrap();
-            let (record, settled) = {
+            let removable = {
                 let state = this.0.state.lock().unwrap();
-                let Some(record) = state.records.get(&id).cloned() else {
+                let Some(record) = state.records.get(&id) else {
                     return Ok(true);
                 };
-                let settled = record.settled || state.settled.contains(&id);
-                (record, settled)
+                record.rejection.as_ref().map_or_else(
+                    || record.status.is_some() && (record.settled || state.settled.contains(&id)),
+                    |rejection| rejection.evidence_acknowledged && rejection.audit_acknowledged,
+                )
             };
             // Incomplete records are reconciliation receipts: preserve them
             // across restart even after their evidence and audit are durable.
-            if record.status.is_none() || !settled {
+            if !removable {
                 return Ok(false);
             }
             #[cfg(test)]
@@ -466,8 +585,9 @@ impl Outbox {
             if record.artifact.is_none() || state.delivery.in_flight.contains(&id) {
                 return None;
             }
-            let handed_off = state.delivery.handed_off.contains(&id);
-            if handed_off
+            let handed_off = record.rejection.is_none() && state.delivery.handed_off.contains(&id);
+            if record.rejection.is_none()
+                && handed_off
                 && (record.status.is_none() || (!record.settled && !state.settled.contains(&id)))
             {
                 return None;
@@ -518,6 +638,10 @@ impl Outbox {
         policy: &PolicyClient,
     ) {
         let record = claim.record;
+        if record.rejection.is_some() {
+            self.deliver_rejection(record, evidence, policy).await;
+            return;
+        }
         let acknowledged = claim.handed_off
             || (evidence
                 .put(Bytes::from(
@@ -553,6 +677,110 @@ impl Outbox {
         } else {
             true
         };
+        self.finish_claim(record.event_id, failed);
+    }
+
+    async fn acknowledge_rejection(
+        &self,
+        id: Uuid,
+        acknowledgement: RejectionAcknowledgement,
+    ) -> Result<(), OutboxUnavailable> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = this.0.writer.lock().unwrap();
+            let mut record = {
+                let state = this.0.state.lock().unwrap();
+                let Some(record) = state.records.get(&id) else {
+                    return Err(OutboxUnavailable);
+                };
+                (**record).clone()
+            };
+            let Some(rejection) = record.rejection.as_mut() else {
+                return Err(OutboxUnavailable);
+            };
+            let acknowledged = match acknowledgement {
+                RejectionAcknowledgement::Evidence => &mut rejection.evidence_acknowledged,
+                RejectionAcknowledgement::Audit => &mut rejection.audit_acknowledged,
+            };
+            if *acknowledged {
+                return Ok(());
+            }
+            *acknowledged = true;
+            atomic_write(&this.0.dir, &record).map_err(|_| {
+                this.0.healthy.store(false, Ordering::Release);
+                OutboxUnavailable
+            })?;
+            this.0
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .insert(id, Arc::new(record));
+            Ok(())
+        })
+        .await
+        .map_err(|_| OutboxUnavailable)?
+    }
+
+    async fn deliver_rejection(
+        &self,
+        record: Arc<Record>,
+        evidence: &EvidenceClient,
+        policy: &PolicyClient,
+    ) {
+        let rejection = record.rejection.as_ref().expect("rejection delivery claim");
+        let mut failed = false;
+        if !rejection.evidence_acknowledged
+            && (evidence
+                .put(Bytes::from(
+                    record
+                        .artifact
+                        .as_ref()
+                        .expect("rejection artifact")
+                        .clone(),
+                ))
+                .await
+                .is_err()
+                || self
+                    .acknowledge_rejection(record.event_id, RejectionAcknowledgement::Evidence)
+                    .await
+                    .is_err())
+        {
+            failed = true;
+        }
+        if !rejection.audit_acknowledged
+            && (policy
+                .audit_event_durable(
+                    record.engagement_id,
+                    record.event_id,
+                    &record.event_type,
+                    record.audit_payload.clone(),
+                )
+                .await
+                .is_err()
+                || self
+                    .acknowledge_rejection(record.event_id, RejectionAcknowledgement::Audit)
+                    .await
+                    .is_err())
+        {
+            failed = true;
+        }
+        let fully_acknowledged = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get(&record.event_id)
+            .and_then(|record| record.rejection.as_ref())
+            .is_some_and(|rejection| {
+                rejection.evidence_acknowledged && rejection.audit_acknowledged
+            });
+        if fully_acknowledged {
+            failed |= self.remove(record.event_id).await.is_err();
+        } else {
+            failed = true;
+        }
         self.finish_claim(record.event_id, failed);
     }
 
@@ -627,6 +855,55 @@ impl Outbox {
 
 impl Record {
     fn valid(&self) -> bool {
+        if let Some(rejection) = &self.rejection {
+            let Some(artifact) = &self.artifact else {
+                return false;
+            };
+            let valid_prefix = rejection.prefix_hex.len() <= 32
+                && rejection.prefix_hex.len() % 2 == 0
+                && rejection
+                    .prefix_hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            let valid_reason = matches!(
+                rejection.reason.as_str(),
+                "OPAQUE_TUNNEL_NOT_ALLOWED" | "TUNNEL_IDLE_TIMEOUT"
+            );
+            let valid_phase = match rejection.phase {
+                RejectionPhase::Before200 => {
+                    rejection.reason == "OPAQUE_TUNNEL_NOT_ALLOWED"
+                        && rejection.prefix_hex.is_empty()
+                }
+                RejectionPhase::After200 => {
+                    rejection.reason != "TUNNEL_IDLE_TIMEOUT" || rejection.prefix_hex.is_empty()
+                }
+            };
+            let expected_artifact = json!({
+                "diagnostic_id": self.event_id,
+                "engagement_id": self.engagement_id,
+                "reason": rejection.reason,
+                "prefix_hex": rejection.prefix_hex,
+            });
+            let expected_payload = json!({
+                "reason": rejection.reason,
+                "phase": rejection.phase,
+                "prefix_hex": rejection.prefix_hex,
+                "evidence_sha256": rejection.evidence_sha256,
+            });
+            return self.reservation == self.event_id
+                && self.request.is_null()
+                && self.status.is_none()
+                && !self.settled
+                && self.event_type == "TUNNEL_REJECTED"
+                && valid_prefix
+                && valid_reason
+                && valid_phase
+                && serde_json::from_str::<Value>(artifact)
+                    .is_ok_and(|value| value == expected_artifact)
+                && rejection.evidence_sha256
+                    == format!("{:x}", Sha256::digest(artifact.as_bytes()))
+                && self.audit_payload == expected_payload;
+        }
         if self.status.is_some_and(|s| !(200..=599).contains(&s)) {
             return false;
         }
@@ -659,6 +936,7 @@ impl Record {
             && (self.status.is_some() || !self.settled)
     }
     fn complete(&mut self, artifact: Option<String>, status: Option<u16>, error: &str) {
+        debug_assert!(self.rejection.is_none());
         self.status = status;
         let artifact = artifact.unwrap_or_else(|| json!({"engagement_id":self.engagement_id,"event_id":self.event_id,"reservation":self.reservation,"request":self.request,"response":{"status":null,"headers":[],"headers_hex":[],"body_hex":"","complete":false},"error":error}).to_string());
         self.event_type = if status.is_some() {
@@ -936,6 +1214,68 @@ mod tests {
         })
         .await;
         assert!(outbox.0.dir.join(format!("{id}.json")).is_file());
+        fs::remove_dir_all(&outbox.0.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnel_rejection_retains_each_sink_acknowledgement_until_both_are_durable() {
+        let outbox = outbox();
+        let engagement = Uuid::new_v4();
+        let diagnostic = Uuid::new_v4();
+        outbox
+            .enqueue_tunnel_rejection(
+                engagement,
+                diagnostic,
+                RejectionPhase::After200,
+                "OPAQUE_TUNNEL_NOT_ALLOWED",
+                "00ff".into(),
+                outbox.try_reserve(engagement).unwrap(),
+            )
+            .await
+            .unwrap();
+        let path = outbox.0.dir.join(format!("{diagnostic}.json"));
+        let retained = || -> Record { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        let record = retained();
+        assert!(record.valid());
+        assert_eq!(record.event_id, diagnostic);
+        assert_eq!(record.reservation, diagnostic);
+        assert_eq!(
+            serde_json::from_str::<Value>(record.artifact.as_ref().unwrap()).unwrap(),
+            json!({
+                "diagnostic_id": diagnostic,
+                "engagement_id": engagement,
+                "reason": "OPAQUE_TUNNEL_NOT_ALLOWED",
+                "prefix_hex": "00ff",
+            })
+        );
+        assert!(!record.rejection.as_ref().unwrap().evidence_acknowledged);
+        assert!(!record.rejection.as_ref().unwrap().audit_acknowledged);
+
+        outbox
+            .acknowledge_rejection(diagnostic, RejectionAcknowledgement::Audit)
+            .await
+            .unwrap();
+        let audit_only = retained();
+        assert!(!audit_only.rejection.as_ref().unwrap().evidence_acknowledged);
+        assert!(audit_only.rejection.as_ref().unwrap().audit_acknowledged);
+        assert!(!outbox.remove(diagnostic).await.unwrap());
+        assert!(
+            path.is_file(),
+            "one sink acknowledgement removed the record"
+        );
+
+        outbox
+            .acknowledge_rejection(diagnostic, RejectionAcknowledgement::Evidence)
+            .await
+            .unwrap();
+        let complete = retained();
+        assert!(complete.rejection.as_ref().unwrap().evidence_acknowledged);
+        assert!(complete.rejection.as_ref().unwrap().audit_acknowledged);
+        assert!(outbox.remove(diagnostic).await.unwrap());
+        assert!(
+            !path.exists(),
+            "fully acknowledged rejection was not drained"
+        );
         fs::remove_dir_all(&outbox.0.dir).unwrap();
     }
 }

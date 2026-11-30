@@ -50,6 +50,7 @@ def test_each_unsigned_field_is_bound_by_signature() -> None:
         "occurred_at": "2026-12-01T08:00:01Z",
         "approved_plan_id": "bf5af540-147a-4976-844b-3f2b3ce5e4fd",
         "approved_plan_hash": "ab" * 32,
+        "roe_manifest_hash": "cd" * 32,
     }
     assert alternatives.keys() == TransitionEvent.model_fields.keys() - {"hitl_signature"}
     key = Ed25519PrivateKey.generate()
@@ -95,11 +96,28 @@ def test_bound_plan_fields_use_existing_canonical_json() -> None:
         assert json.loads(event.model_dump_json()) == {**expected, "hitl_signature": None}
 
 
+def test_bound_roe_digest_uses_existing_canonical_json() -> None:
+    digest = "cd" * 32
+    event = TransitionEvent.model_validate({**UNSIGNED, "roe_manifest_hash": digest})
+    expected = {**UNSIGNED, "roe_manifest_hash": digest}
+    assert event.canonical_envelope() == json.dumps(
+        expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    assert json.loads(event.model_dump_json()) == {**expected, "hitl_signature": None}
+
+
 @pytest.mark.parametrize("value", ["ab" * 31, "AB" * 32, "a" * 63 + "\x00"])
 def test_malformed_approved_plan_hash_is_rejected(value: str) -> None:
     with pytest.raises(ValidationError) as error:
         TransitionEvent.model_validate({**UNSIGNED, "approved_plan_hash": value})
     assert error.value.errors()[0]["loc"] == ("approved_plan_hash",)
+
+
+@pytest.mark.parametrize("value", ["cd" * 31, "CD" * 32, "c" * 63 + "\x00"])
+def test_malformed_roe_manifest_hash_is_rejected(value: str) -> None:
+    with pytest.raises(ValidationError) as error:
+        TransitionEvent.model_validate({**UNSIGNED, "roe_manifest_hash": value})
+    assert error.value.errors()[0]["loc"] == ("roe_manifest_hash",)
 
 
 def test_destructive_plan_requires_independent_approvals() -> None:
@@ -175,6 +193,72 @@ def test_approved_headers_require_safe_canonical_form() -> None:
     ):
         with pytest.raises(ValidationError):
             ApprovedAction.model_validate({**base, "headers": headers})
+def test_approved_action_digest_binds_every_egress_component() -> None:
+    action = ApprovedAction.model_validate({
+        "scheme": "https",
+        "authority": "api.example.com:443",
+        "method": "POST",
+        "path_and_query": "/validate?case=1%202",
+        "headers": [
+            {"name": "content-type", "value_hex": "6170706c69636174696f6e2f6a736f6e"},
+            {"name": "x-validation-mode", "value_hex": "73616665"},
+        ],
+        "body_sha256": "ab" * 32,
+        "expected_delta": "A synthetic validation marker appears",
+        "max_executions": 1,
+        "expires_at": "2026-12-01T12:30:00Z",
+        "nonce": "d24b8718-3b63-4520-b887-7e33422f1129",
+    })
+    digest = action.request_digest()
+    replacements = {
+        "scheme": "http",
+        "authority": "api.example.com:8443",
+        "method": "PUT",
+        "path_and_query": "/validate?case=2",
+        "headers": (),
+        "body_sha256": "cd" * 32,
+    }
+    for field, replacement in replacements.items():
+        changed = ApprovedAction.model_validate({
+            **action.model_dump(mode="json"), field: replacement,
+        })
+        assert changed.request_digest() != digest, field
+
+
+def test_action_signature_covers_limits_and_expected_effect() -> None:
+    action = ApprovedAction.model_validate({
+        "scheme": "http", "authority": "192.0.2.10:8080", "method": "GET",
+        "path_and_query": "/health", "headers": [], "body_sha256": "00" * 32,
+        "expected_delta": "The test marker is present", "max_executions": 2,
+        "expires_at": "2026-12-01T12:30:00Z",
+        "nonce": "d24b8718-3b63-4520-b887-7e33422f1129",
+    })
+    key = Ed25519PrivateKey.generate()
+    signature = key.sign(action.canonical_envelope())
+    for field, replacement in {
+        "expected_delta": "A different effect",
+        "max_executions": 3,
+        "expires_at": "2026-12-01T13:30:00Z",
+        "nonce": "3f1e924a-14e7-4f72-8f12-bcb6f5f79d89",
+    }.items():
+        changed = ApprovedAction.model_validate({
+            **action.model_dump(mode="json"), field: replacement,
+        })
+        with pytest.raises(InvalidSignature):
+            key.public_key().verify(signature, changed.canonical_envelope())
+
+
+def test_cross_service_request_digest_fixture() -> None:
+    action = ApprovedAction.model_validate({
+        "scheme": "https", "authority": "api.example.com:443", "method": "POST",
+        "path_and_query": "/validate?case=1",
+        "headers": [{"name": "x-validation-mode", "value_hex": "73616665"}],
+        "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "expected_delta": "The synthetic marker appears", "max_executions": 1,
+        "expires_at": "2026-12-01T12:30:00Z",
+        "nonce": "d24b8718-3b63-4520-b887-7e33422f1129",
+    })
+    assert action.request_digest() == "f4deb9e73cdbfc5ccf21217287fddf64d7b57998a9f698b3e869010b5795646a"
 
 
 def test_ledger_payload_round_trip_preserves_signed_bytes() -> None:

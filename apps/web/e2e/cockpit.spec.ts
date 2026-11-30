@@ -17,6 +17,7 @@ const stopId = required('M10_STOP_ID')
 const reviewId = required('M10_REVIEW_ID')
 const reportId = required('M10_REPORT_ID')
 const operator = required('M10_OPERATOR')
+const killswitchToken = required('M10_KILLSWITCH_TOKEN')
 const fixtureBytes = Buffer.from('RedOps synthetic evidence. No client data.\n')
 const artifactSha256 = createHash('sha256').update(fixtureBytes).digest('hex')
 const reportEndpoint = '/api/report/render'
@@ -50,8 +51,12 @@ test.beforeEach(async ({ page, context }) => {
   const attempts: string[] = []
   outbound.set(page, attempts)
   await context.route('**/*', async route => {
-    if (new URL(route.request().url()).origin === origin) {
-      await route.continue()
+    const url = new URL(route.request().url())
+    if (url.origin === origin) {
+      const headers = url.pathname.endsWith('/killswitch')
+        ? { ...route.request().headers(), authorization: `Bearer ${killswitchToken}` }
+        : route.request().headers()
+      await route.continue({ headers })
     } else {
       attempts.push(route.request().url())
       await route.abort('blockedbyclient')
@@ -194,7 +199,7 @@ test('withholds the evidence download if the returned bytes fail SHA-256 verific
   await page.getByRole('textbox', { name: 'Finding ID', exact: true }).fill('m10-finding')
   await page.getByRole('button', { name: 'Find evidence', exact: true }).click()
   await expect(page.getByText(artifactSha256, { exact: true })).toBeVisible()
-  await page.route(`${origin}/api/evidence/artifacts/${artifactSha256}`, async route => {
+  await page.route(`${origin}/api/evidence/engagements/${reviewId}/artifacts/${artifactSha256}`, async route => {
     const response = await route.fetch({ maxRedirects: 0 })
     const altered = await response.body()
     altered.writeUInt8(altered.readUInt8(0) ^ 1, 0)

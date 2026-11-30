@@ -85,6 +85,7 @@ class Engagement(BaseModel):
     current_state: EngagementState = EngagementState.INIT_SCOPING
     roe_manifest: RoeManifest | None = None
     roe_signature_hash: Sha256Hex | None = None
+    active_roe_manifest_hash: Sha256Hex | None = None
 
     @model_validator(mode="after")
     def check_manifest_owner(self) -> Self:

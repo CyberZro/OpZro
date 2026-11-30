@@ -42,9 +42,11 @@ engagement before routing each request on the cockpit's origin.
 | --- | --- |
 | `POST /api/report/render` | Report service `POST /render` |
 | `GET /api/orchestrator/engagements/{id}/findings` | Orchestrator `GET /engagements/{id}/findings` |
+| `GET /api/evidence/engagements/{id}/artifacts/{sha256}` | Evidence service `GET /engagements/{id}/artifacts/{sha256}` |
 
 For the report route, authorize the engagement identified by `engagement_id`
-in the request body.
+in the request body. For evidence listings, authorize the `engagement_id` query
+parameter; artifact downloads carry the authorization scope in the path.
 
 The positive checks exercise RoE draft export, authoritative rejection of an
 invalid signature, the externally signed lock transition, the emergency stop

@@ -10,9 +10,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
 from uuid import UUID
 
-from contracts.events import ActorType, AuditEvent, EngagementState, TransitionEvent
+from contracts.events import ActorType, AuditEvent, EngagementState, Sha256Hex, TransitionEvent
 from contracts.ledger import LedgerRecord
 from contracts.plans import ValidationPlan
+from contracts.plans import ActivePlan
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -21,25 +22,39 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg import Error as PostgresError
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from redis import Redis
 from redis.exceptions import RedisError
 
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receipt, lock_engagement
 from deps import Services, services
 from engagements import router as engagements_router
+from finding_promotions import router as finding_promotions_router
 from ledger import (
     AuditReplayConflict, EngagementNotFound, get_active_plan, get_state, halt_engagement, read_ledger,
+    AuditReplayConflict, EngagementNotFound, get_authority, get_state, halt_engagement, read_ledger,
     record_audit_event, record_review_transition,
+    AuditReplayConflict, EngagementNotFound, get_control_authority, get_killswitch_control,
+    halt_engagement, read_ledger, record_audit_event, record_review_transition,
 )
 from signatures import load_operator_public_keys
-from state_machine import Reason, TransitionDenied, require_engagement_id
+from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
+from transition_auth import (
+    TransitionCaller, identify_transition_caller, load_transition_callers,
+    validate_transition_callers,
+)
 
 Resources = Annotated[Services, Depends(services)]
 
 
 class StateResponse(BaseModel):
     state: EngagementState
+    approval: ActivePlan | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AuthorityResponse(BaseModel):
+    state: EngagementState
+    roe_manifest_hash: Sha256Hex | None
 
 
 class ActivePlanResponse(BaseModel):
@@ -62,6 +77,45 @@ class StopResponse(BaseModel):
     next_state: Literal[EngagementState.HALTED_KILLSWITCH] = EngagementState.HALTED_KILLSWITCH
     ledger_hash: str | None
     notification_published: bool
+
+
+KILLSWITCH_CHANNEL = "redops:killswitch"
+KILLSWITCH_EPOCH_HEADER = "X-Killswitch-Epoch"
+KILLSWITCH_CONTROL_SCRIPT = """
+local current = redis.call('GET', KEYS[1])
+local incoming_epoch = ARGV[1]
+if current then
+    local separator = string.find(current, ':', 1, true)
+    if not separator then return redis.error_reply('invalid killswitch control') end
+    local current_epoch = string.sub(current, 1, separator - 1)
+    if #current_epoch > #incoming_epoch
+       or (#current_epoch == #incoming_epoch and current_epoch > incoming_epoch) then
+        return 0
+    end
+    if current_epoch == incoming_epoch and current ~= ARGV[2] then
+        return redis.error_reply('conflicting killswitch control')
+    end
+end
+redis.call('SET', KEYS[1], ARGV[2])
+if ARGV[3] == '1' then redis.call('PUBLISH', ARGV[4], ARGV[5]) end
+return 1
+"""
+
+
+def publish_killswitch_control(
+    publisher: Redis, engagement_id: UUID, state: EngagementState, epoch: int,
+) -> bool:
+    """Monotonically mirror one durable ledger control point into Redis."""
+    halted = state == EngagementState.HALTED_KILLSWITCH
+    token = f"{epoch}:{int(halted)}"
+    payload = json.dumps({
+        "engagement_id": str(engagement_id), "state": state, "epoch": epoch,
+    })
+    result: object = publisher.eval(
+        KILLSWITCH_CONTROL_SCRIPT, 1, f"redops:killswitch:v1:{engagement_id}",
+        str(epoch), token, str(int(halted)), KILLSWITCH_CHANNEL, payload,
+    )
+    return isinstance(result, int) and result == 1
 
 
 async def validate_audit_wire(request: Request) -> None:
@@ -88,19 +142,44 @@ def create_app(
     *, database_url: str | None = None, redis_url: str | None = None,
     trusted_public_keys: Mapping[str, Ed25519PublicKey] | None = None,
     m4_audit_token: str | None = None, audit_outbox_path: str | None = None,
+    transition_callers: tuple[TransitionCaller, ...] | None = None,
+    m4_killswitch_token: str | None = None, operator_killswitch_token: str | None = None,
 ) -> FastAPI:
     keys = dict(trusted_public_keys) if trusted_public_keys is not None else load_operator_public_keys()
     audit_token = m4_audit_token if m4_audit_token is not None else os.getenv("M4_AUDIT_TOKEN")
+    stop_tokens = tuple(
+        token.encode()
+        for token in (
+            m4_killswitch_token if m4_killswitch_token is not None else os.getenv("M4_KILLSWITCH_TOKEN"),
+            (operator_killswitch_token if operator_killswitch_token is not None
+             else os.getenv("OPERATOR_KILLSWITCH_TOKEN")),
+        )
+        if token
+    )
     outbox_path = audit_outbox_path or os.getenv("ORCHESTRATOR_AUDIT_OUTBOX")
+    callers = validate_transition_callers(
+        transition_callers if transition_callers is not None else load_transition_callers()
+    )
+    bearer_scheme = HTTPBearer(auto_error=False)
 
     async def authenticate_m4(
         request: Request,
-        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))],
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     ) -> None:
         if (
             not audit_token or bearer is None or len(request.headers.getlist("authorization")) != 1
             or not secrets.compare_digest(bearer.credentials.encode(), audit_token.encode())
         ):
+            raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+
+    def authenticate_killswitch(
+        request: Request,
+        bearer: HTTPAuthorizationCredentials | None,
+    ) -> None:
+        matches = () if bearer is None else tuple(
+            secrets.compare_digest(bearer.credentials.encode(), token) for token in stop_tokens
+        )
+        if len(request.headers.getlist("authorization")) != 1 or not any(matches):
             raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
     @asynccontextmanager
@@ -118,7 +197,7 @@ def create_app(
                 kwargs={"autocommit": True},
             ) if outbox_path else nullcontext(None)) as audit_pool,
         ):
-            app.state.services = Services(pool, publisher)
+            app.state.services = Services(pool, publisher, keys)
             # Audit acceptance can wait on the engagement row lock and durable
             # SQLite commit. Keep those waits out of the state/transition/stop
             # pool, including the worker and receipt polling. Default mode opens
@@ -143,6 +222,7 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(engagements_router)
+    app.include_router(finding_promotions_router)
 
     @app.exception_handler(EngagementNotFound)
     async def missing_engagement(request: Request, exc: EngagementNotFound) -> JSONResponse:
@@ -153,7 +233,7 @@ def create_app(
         route_name = getattr(request.scope.get("route"), "name", None)
         if route_name in ("create_engagement", "update_roe"):
             return JSONResponse(status_code=422, content={"reason": Reason.INVALID_MANIFEST})
-        if route_name in ("transition", "append_audit"):
+        if route_name in ("transition", "append_audit", "promote_finding"):
             return JSONResponse(status_code=422, content={"reason": Reason.INVALID_EVENT})
         return await request_validation_exception_handler(request, exc)
 
@@ -162,9 +242,32 @@ def create_app(
         return JSONResponse(status_code=exc.status_code, content={"reason": exc.reason})
 
     @app.get("/engagements/{id}/state")
-    def state(id: UUID, resources: Resources) -> StateResponse:
+    def state(id: UUID, resources: Resources, response: Response) -> StateResponse:
         with resources.database.connection() as conn:
-            return StateResponse(state=get_state(conn, id))
+            current, epoch, approval = get_control_authority(conn, id)
+        response.headers[KILLSWITCH_EPOCH_HEADER] = str(epoch)
+        # The immutable transition row is replayable authority. A read repairs
+        # a missed publication, while Redis failure leaves the DB response valid
+        # so M3/M4 can still deny from the authoritative state and epoch.
+        try:
+            publish_killswitch_control(resources.notifications, id, current, epoch)
+        except RedisError:
+            pass
+        return StateResponse(state=current, approval=approval)
+
+    @app.get("/engagements/{id}/validation-admission", status_code=423)
+    def validation_admission(id: UUID) -> JSONResponse:
+        """No stored approval binds both the exact request and the locked RoE."""
+        return JSONResponse(
+            status_code=423, content={"reason": "ACTIVE_VALIDATION_PAUSED"},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
+    def authority(id: UUID, resources: Resources) -> AuthorityResponse:
+        with resources.database.connection() as conn:
+            state, manifest_hash = get_authority(conn, id)
+        return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
 
     @app.get(
         "/engagements/{id}/active-plan",
@@ -278,22 +381,49 @@ def create_app(
             return local
         raise HTTPException(404, "Unknown audit event")
 
-    @app.post("/engagements/{id}/killswitch")
-    def killswitch(id: UUID, resources: Resources) -> StopResponse:
+    def stop_engagement(
+        id: UUID, resources: Services, request: Request,
+        bearer: HTTPAuthorizationCredentials | None,
+    ) -> StopResponse:
+        authenticate_killswitch(request, bearer)
+    def stop_engagement(id: UUID, resources: Services) -> StopResponse:
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
-        # Publish after commit. A retry publishes again without duplicating the journal row.
+            current, epoch = get_killswitch_control(conn, id)
+        # The committed ledger row remains a replayable outbox if this immediate
+        # monotonic Redis mirror or Pub/Sub delivery fails.
         try:
-            resources.notifications.publish("redops:killswitch", json.dumps({
-                "engagement_id": str(id), "state": EngagementState.HALTED_KILLSWITCH,
-            }))
+            published = publish_killswitch_control(resources.notifications, id, current, epoch)
         except RedisError:
             return StopResponse(ledger_hash=digest, notification_published=False)
-        return StopResponse(ledger_hash=digest, notification_published=True)
+        return StopResponse(ledger_hash=digest, notification_published=published)
+
+    @app.post(
+        "/engagements/{id}/killswitch",
+        responses={401: {"description": "Invalid emergency-stop credential"}},
+    )
+    def killswitch(
+        id: UUID, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> StopResponse:
+        authenticate_killswitch(request, bearer)
+        return stop_engagement(id, resources)
+
+    @app.post(
+        "/engagements/{id}/killswitch",
+        responses={401: {"description": "Invalid emergency-stop credential"}},
+    )
+    def killswitch(
+        id: UUID, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> StopResponse:
+        return stop_engagement(id, resources, request, bearer)
 
     @app.post(
         "/engagements/{id}/transition",
         responses={
+            401: {"description": "A halt event requires an emergency-stop credential."},
+            401: {"description": "A non-human caller credential is missing or invalid."},
             403: {
                 "model": TransitionError,
                 "description": "A transition or plan-approval signature is missing or invalid.",
@@ -301,24 +431,70 @@ def create_app(
             404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
             409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
             422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or incomplete plan action/binding."},
+                "description": "A required human signature is missing or invalid, an optional signature is invalid, or active validation is paused.",
+            },
+            404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
+                "description": "A transition or stored plan approval signature is missing or invalid.",
+                "description": "The authenticated caller scope or a required transition signature is invalid.",
+            },
+            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, missing plan binding, or missing exact action."},
         },
     )
-    def transition(id: UUID, event: TransitionEvent, resources: Resources) -> ReviewResponse | StopResponse:
+    def transition(
+        id: UUID, event: TransitionEvent, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
-        Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
-        requires a trusted human signature, including manual reset after a halt.
+        Entry to ROE_LOCKED and COMPLETED_ARCHIVED requires a trusted human
+        signature, including manual reset after a halt. Entry to
+        CONTROLLED_VALIDATION remains fail-closed with TRANSITION_UNAVAILABLE.
+        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
+        Every human-attributed event requires its trusted operator signature.
+        AI_AGENT and SYSTEM events require a bearer identity scoped to the exact
+        actor, engagement, and edge. Entry to ROE_LOCKED, CONTROLLED_VALIDATION,
+        and COMPLETED_ARCHIVED remains human-only, including reset after a halt.
         Entry to CONTROLLED_VALIDATION also binds the approval to the stored
         plan in this engagement via approved_plan_id and approved_plan_hash.
         Applied transition event IDs cannot be reused within an engagement.
         Emergency stops use the idempotent killswitch handler regardless of the
         submitted source state.
         """
+        if event.actor_type != ActorType.HUMAN_OPERATOR:
+            if bearer is None or len(request.headers.getlist("authorization")) != 1:
+                raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+            caller = identify_transition_caller(bearer.credentials, callers)
+            if caller is None:
+                raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+            bound_event = caller.bind(id, event)
+            if bound_event is None:
+                raise TransitionDenied(Reason.CALLER_NOT_AUTHORIZED, 403)
+            event = bound_event
         if event.to_state == EngagementState.HALTED_KILLSWITCH:
+            if event.actor_type == ActorType.HUMAN_OPERATOR:
+                require_review_transition(event, keys)
+                authenticate_killswitch(request, bearer)
             require_engagement_id(id, event)
-            return killswitch(id, resources)
+            return stop_engagement(id, resources, request, bearer)
+            return stop_engagement(id, resources)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)
+            if event.from_state == EngagementState.HALTED_KILLSWITCH:
+                current, epoch = get_killswitch_control(conn, id)
+            else:
+                current = None
+                epoch = 0
+        # A signed reset advances the same durable control epoch. Until this
+        # mirror succeeds, stale Redis stop state continues to fail closed.
+        if current is not None:
+            try:
+                publish_killswitch_control(resources.notifications, id, current, epoch)
+            except RedisError:
+                pass
         return ReviewResponse(next_state=event.to_state, ledger_hash=digest)
 
     return app

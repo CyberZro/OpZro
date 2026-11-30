@@ -13,6 +13,7 @@ from contracts.events import AuditEvent, Ed25519Signature, RecordedAuditEvent, T
 from contracts.findings import AssetEdge, AssetNode, AttackChain, Finding, FindingStatus
 from contracts.ledger import LedgerRecord
 from contracts.plans import ApprovedAction, ApprovedHeader, ValidationPlan
+from contracts.plans import ActivePlan, ApprovedAction, ApprovedHeader, ValidationPlan
 from contracts.roe import Engagement, RoeManifest
 from contracts.tasks import WorkflowTask
 
@@ -54,8 +55,23 @@ def examples() -> Iterator[BaseModel]:
     })
     yield action
     yield ValidationPlan.model_validate({
-        "id": "plan-1", "engagement_id": engagement.id, "blast_radius": "READ_ONLY",
+    approved_header = ApprovedHeader(name="x-validation-mode", value_hex="73616665")
+    yield approved_header
+    approved_action = ApprovedAction.model_validate({
+        "scheme": "https", "authority": "api.example.com:443", "method": "GET",
+        "path_and_query": "/validate", "headers": [approved_header],
+        "body_sha256": "00" * 32, "expected_delta": "The test marker is present",
+        "max_executions": 1, "expires_at": "2026-12-01T12:30:00Z",
+        "nonce": "d24b8718-3b63-4520-b887-7e33422f1129",
     })
+    yield approved_action
+    plan = ValidationPlan.model_validate({
+        "id": "plan-1", "engagement_id": engagement.id, "blast_radius": "READ_ONLY",
+        "approved_action": approved_action,
+    })
+    yield plan
+    yield ActivePlan(plan_id="bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+                     plan_hash="ab" * 32, action=approved_action)
     yield WorkflowTask.model_validate({
         "id": "task-1", "engagement_id": engagement.id, "mode": "MANUAL_ONLY",
     })
