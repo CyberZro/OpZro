@@ -1,5 +1,6 @@
 """Policy decisions against real Rego and Redis, with an isolated orchestrator response."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import time
 from unittest.mock import patch
 from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -20,18 +22,40 @@ from uuid import UUID, uuid4
 import httpx
 import main
 import pytest
+from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from redis import Redis
 
-from main import AccountStore, create_app
+import main
+from main import AccountStore, RequestBodyLimitMiddleware, create_app
 
 ROOT = Path(__file__).resolve().parents[3]
 ROE = ROOT / "tests/fixtures/roe_sample.json"
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 TS = "2026-12-01T12:00:00Z"
 HEADER = "X-Policy-Reservation"
+EPOCH_HEADER = "X-Policy-Killswitch-Epoch"
+PLAN_ID_HEADER = "X-Policy-Plan-ID"
+PLAN_HASH_HEADER = "X-Policy-Plan-Hash"
+PLAN_ID = "bf5af540-147a-4976-844b-3f2b3ce5e4fd"
+PLAN_HASH = "ab" * 32
+PLAN_NONCE = "d24b8718-3b63-4520-b887-7e33422f1129"
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+ACTION = {
+    "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
+    "path_and_query": "/v1/report", "headers": [], "body_sha256": EMPTY_SHA256,
+    "expected_delta": "The synthetic report is returned", "max_executions": 1000,
+    "expires_at": "2099-01-01T00:00:00Z", "nonce": PLAN_NONCE,
+}
+REQUEST_DIGEST = hashlib.sha256(json.dumps(
+    {key: ACTION[key] for key in (
+        "authority", "body_sha256", "headers", "method", "path_and_query", "scheme",
+    )}, sort_keys=True, separators=(",", ":"),
+).encode()).hexdigest()
+M4_TOKEN = "test-only-m4-service-secret"
+M4_AUTHORIZATION: dict[str, str] = {"authorization": f"Bearer {M4_TOKEN}"}
 
 
 @pytest.fixture(scope="module")
@@ -68,10 +92,13 @@ def opa_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 def envelope(digest: str, **overrides: object) -> dict[str, object]:
     return {
-        "manifest_hash": digest,
+        "manifest_hash": digest, "approved_plan_id": PLAN_ID, "approved_plan_hash": PLAN_HASH,
         "request": {
             "method": "GET", "host": "api.staging.example.com", "ip": "198.51.100.7",
-            "path": "/v1/report", "ts": TS, **overrides,
+            "path": "/v1/report", "ts": TS, "scheme": "https",
+            "authority": "api.staging.example.com:443", "path_and_query": "/v1/report",
+            "headers": [], "body_sha256": EMPTY_SHA256, "request_digest": REQUEST_DIGEST,
+            **overrides,
         },
     }
 
@@ -83,6 +110,19 @@ def decision(response: httpx.Response, expected: bool) -> None:
     assert body["allow"] is expected, body
     assert isinstance(body["reason"], str) and body["reason"]
     assert bool(response.headers.get(HEADER)) is expected
+    assert bool(response.headers.get(EPOCH_HEADER)) is expected
+    assert bool(response.headers.get(PLAN_ID_HEADER)) is expected
+    assert bool(response.headers.get(PLAN_HASH_HEADER)) is expected
+
+
+def ready(request: httpx.Request) -> httpx.Response:
+    assert request.method == "GET" and request.url.path.endswith("/validation-admission")
+    return httpx.Response(
+        200, json={"state": "CONTROLLED_VALIDATION", "approval": {
+            "plan_id": PLAN_ID, "plan_hash": PLAN_HASH, "action": ACTION,
+        }},
+        headers={"X-Killswitch-Epoch": "0"},
+    )
 
 
 @dataclass
@@ -123,6 +163,7 @@ class Sandbox:
             if key not in self.created_keys:
                 assert not self.store.redis.exists(key), f"Expected a disposable Redis database; test key exists: {key}"
                 self.created_keys.add(key)
+                self.created_keys.add(self.store._approval_key(engagement, PLAN_NONCE))
             self.store.initialize(engagement)
         return engagement, digest
 
@@ -145,6 +186,7 @@ class Sandbox:
         now: datetime = NOW, time_us: Callable[[], int] | None = None,
         opa: str | None = None, redis_url: str | None = None,
         bypass_pause: bool = True,
+        opa: str | None = None, redis_url: str | None = None, authenticated: bool = True,
     ) -> Iterator[TestClient]:
         app = create_app(
             manifest_dir=self.directory, orchestrator_url="http://orchestrator.invalid",
@@ -161,10 +203,16 @@ class Sandbox:
         else:
             with TestClient(app) as client:
                 yield client
+        headers = M4_AUTHORIZATION if authenticated else {}
+        with TestClient(app, headers=headers) as client:
+            yield client
 
 
 @pytest.fixture
-def sandbox(opa_url: str, tmp_path: Path) -> Iterator[Sandbox]:
+def sandbox(
+    opa_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Sandbox]:
+    monkeypatch.setenv("M4_AUDIT_TOKEN", M4_TOKEN)
     url = os.environ.get("POLICY_TEST_REDIS_URL") or os.environ.get("ORCHESTRATOR_TEST_REDIS_URL")
     if not url:
         pytest.fail("Set POLICY_TEST_REDIS_URL to a disposable Redis database")
@@ -178,6 +226,51 @@ def sandbox(opa_url: str, tmp_path: Path) -> Iterator[Sandbox]:
                 redis.delete(*sandbox.created_keys)
 
 
+def test_admission_pause_prevents_reservation_even_for_an_allowed_manifest(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    key = sandbox.store._key(engagement)
+    before = sandbox.store.redis.dump(key)
+
+    def paused(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
+        return httpx.Response(423, json={"reason": "ACTIVE_VALIDATION_PAUSED"})
+
+    with sandbox.service(state=paused) as client:
+        response = client.post("/evaluate", json=envelope(digest))
+        decision(response, False)
+        assert response.json()["reason"] == "ACTIVE_VALIDATION_PAUSED"
+    assert sandbox.store.redis.dump(key) == before
+
+
+def test_evaluate_requires_m4_auth_before_policy_dependencies(
+    sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, digest = sandbox.provision()
+    dependency_calls = 0
+
+    def unexpected_dependency(*_: object, **__: object) -> object:
+        nonlocal dependency_calls
+        dependency_calls += 1
+        raise AssertionError("unauthenticated evaluation reached a policy dependency")
+
+    monkeypatch.setattr(main.DecisionCache, "read_manifest", unexpected_dependency)
+    monkeypatch.setattr(main.AccountStore, "reserve", unexpected_dependency)
+    with sandbox.service(authenticated=False) as client:
+        assert client.post("/evaluate", json=envelope(digest)).status_code == 401
+        assert client.post(
+            "/evaluate", json=envelope(digest), headers={"authorization": "Bearer wrong"},
+        ).status_code == 401
+        duplicate = [
+            ("authorization", f"Bearer {M4_TOKEN}"),
+            ("authorization", f"Bearer {M4_TOKEN}"),
+        ]
+        assert client.post("/evaluate", json=envelope(digest), headers=duplicate).status_code == 401
+        monkeypatch.delenv("M4_AUDIT_TOKEN")
+        unavailable = client.post("/evaluate", json=envelope(digest), headers=M4_AUTHORIZATION)
+        assert unavailable.status_code == 503
+    assert dependency_calls == 0
+
+
 def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision(exact=True)
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
@@ -185,6 +278,8 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     def fixture_state(request: httpx.Request) -> httpx.Response:
         assert request.url.path == f"/engagements/{engagement}/authority"
         return sandbox.ready(request)
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
+        return ready(request)
 
     with sandbox.service(state=fixture_state) as client:
         for overrides in (
@@ -195,10 +290,74 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
             {"ts": "2026-12-13T12:00:00Z"},
         ):
             decision(client.post("/evaluate", json=envelope(digest, **overrides)), False)
-        for host in ("api.staging.example.com", "web-app.staging.example.internal"):
-            accepted = client.post("/evaluate", json=envelope(digest, host=host))
-            decision(accepted, True)
-            assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+        accepted = client.post("/evaluate", json=envelope(digest))
+        decision(accepted, True)
+        assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+
+
+def test_exact_action_mutations_are_denied_before_reservation(sandbox: Sandbox) -> None:
+    _, digest = sandbox.provision()
+    with sandbox.service() as client:
+        for mutation in (
+            {"scheme": "http"},
+            {"method": "POST"},
+            {"host": "other.staging.example.com"},
+            {"authority": "api.staging.example.com:8443"},
+            {"path_and_query": "/v1/report?expanded=true"},
+            {"headers": [{"name": "x-mode", "value_hex": "73616665"}]},
+            {"body_sha256": "11" * 32},
+            {"request_digest": "22" * 32},
+        ):
+            response = client.post("/evaluate", json=envelope(digest, **mutation))
+            decision(response, False)
+            assert response.json()["reason"] == "PLAN_MISMATCH"
+        for field, replacement in (
+            ("approved_plan_id", "5fe0a4ba-e00a-41fa-b847-94c245d3796c"),
+            ("approved_plan_hash", "cd" * 32),
+        ):
+            payload = envelope(digest)
+            payload[field] = replacement
+            response = client.post("/evaluate", json=payload)
+            decision(response, False)
+            assert response.json()["reason"] == "PLAN_MISMATCH"
+
+
+def test_plan_count_is_consumed_atomically(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision(max_requests_per_second=100)
+    nonce = str(uuid4())
+    action = {**ACTION, "max_executions": 1, "nonce": nonce}
+    sandbox.created_keys.add(sandbox.store._approval_key(engagement, nonce))
+
+    def one_shot(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/state")
+        return httpx.Response(200, json={
+            "state": "CONTROLLED_VALIDATION",
+            "approval": {"plan_id": PLAN_ID, "plan_hash": PLAN_HASH, "action": action},
+        }, headers={"X-Killswitch-Epoch": "0"})
+
+    with sandbox.service(state=one_shot) as client:
+        accepted = client.post("/evaluate", json=envelope(digest))
+        decision(accepted, True)
+        assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+        replay = client.post("/evaluate", json=envelope(digest))
+        decision(replay, False)
+        assert replay.json()["reason"] == "PLAN_EXHAUSTED"
+
+
+def test_expired_plan_is_denied_before_reservation(sandbox: Sandbox) -> None:
+    _, digest = sandbox.provision()
+    action = {**ACTION, "expires_at": "2026-12-01T11:59:59Z"}
+
+    def expired(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "state": "CONTROLLED_VALIDATION",
+            "approval": {"plan_id": PLAN_ID, "plan_hash": PLAN_HASH, "action": action},
+        }, headers={"X-Killswitch-Epoch": "0"})
+
+    with sandbox.service(state=expired) as client:
+        response = client.post("/evaluate", json=envelope(digest))
+        decision(response, False)
+        assert response.json()["reason"] == "PLAN_EXPIRED"
 
 
 def test_client_cannot_backdate_service_window(sandbox: Sandbox) -> None:
@@ -258,6 +417,70 @@ def test_strict_request_shape(sandbox: Sandbox) -> None:
             decision(client.post("/evaluate", content=corrupted, headers={"content-type": "application/json"}), False)
 
 
+def test_request_body_limit_counts_declared_chunked_and_underreported_input() -> None:
+    async def check() -> None:
+        consumed: list[bytes] = []
+        app = FastAPI()
+
+        @app.post("/")
+        async def consume(request: Request) -> Response:
+            body = await request.body()
+            consumed.append(body)
+            return Response(content=body)
+
+        app.add_middleware(RequestBodyLimitMiddleware, max_bytes=8, timeout_seconds=1)
+
+        async def chunks(*parts: bytes) -> AsyncIterator[bytes]:
+            for part in parts:
+                yield part
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            declared = await client.post("/", content=b"", headers={"content-length": "9"})
+            chunked = await client.post("/", content=chunks(b"1234", b"56789"))
+            underreported = await client.post(
+                "/", content=chunks(b"1234", b"56789"), headers={"content-length": "1"},
+            )
+            accepted = await client.post("/", content=chunks(b"1234", b"5678"))
+
+        assert [declared.status_code, chunked.status_code, underreported.status_code] == [413, 413, 413]
+        assert declared.json() == chunked.json() == underreported.json() == {
+            "detail": "REQUEST_BODY_TOO_LARGE",
+        }
+        assert accepted.status_code == 200 and accepted.content == b"12345678"
+        assert consumed == [b"12345678"]
+
+    asyncio.run(check())
+
+
+def test_request_body_limit_times_out_before_dispatch() -> None:
+    async def check() -> None:
+        consumed: list[bytes] = []
+        app = FastAPI()
+
+        @app.post("/")
+        async def consume(request: Request) -> Response:
+            body = await request.body()
+            consumed.append(body)
+            return Response(content=body)
+
+        app.add_middleware(RequestBodyLimitMiddleware, max_bytes=8, timeout_seconds=0.01)
+
+        async def stalled() -> AsyncIterator[bytes]:
+            yield b"1234"
+            await asyncio.Event().wait()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post("/", content=stalled())
+
+        assert response.status_code == 408
+        assert response.json() == {"detail": "REQUEST_BODY_TIMEOUT"}
+        assert consumed == []
+
+    asyncio.run(check())
+
+
 json_values = st.recursive(
     st.one_of(st.none(), st.integers(), st.booleans(), st.text(max_size=12)),
     lambda leaf: st.one_of(st.lists(leaf, max_size=3), st.dictionaries(st.text(max_size=8), leaf, max_size=3)),
@@ -288,6 +511,9 @@ def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
     with sandbox.service(state=lambda _: httpx.Response(200, json={
         "state": state, "roe_manifest_hash": digest,
     }), bypass_pause=False) as client:
+    with sandbox.service(state=lambda _: httpx.Response(
+        200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
+    )) as client:
         decision(client.post("/evaluate", json=envelope(digest)), False)
 
 
@@ -316,6 +542,15 @@ def test_matching_authority_stays_paused_without_reservation(sandbox: Sandbox) -
         decision(paused, False)
         assert paused.json()["reason"] == "TRANSITION_UNAVAILABLE"
         assert sandbox.store._read(sandbox.store._key(engagement))[1].active_workers == 0
+    def mutable_state(request: httpx.Request) -> httpx.Response:
+        if state == "CONTROLLED_VALIDATION":
+            return ready(request)
+        return httpx.Response(200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"})
+
+    with sandbox.service(state=mutable_state) as client:
+        admitted = client.post("/evaluate", json=envelope(digest))
+        decision(admitted, True)
+        assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)
         state = "HALTED_KILLSWITCH"
         halted = client.post("/evaluate", json=envelope(digest))
         decision(halted, False)

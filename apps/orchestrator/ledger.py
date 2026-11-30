@@ -7,12 +7,18 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from contracts.events import ActorType, AuditEvent, EngagementState, RecordedAuditEvent, TransitionEvent
+from contracts.findings import FindingStatus
 from contracts.ledger import LedgerRecord
 from contracts.roe import RoeManifest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from psycopg import Connection
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
+from contracts.plans import ActivePlan, ValidationPlan
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from psycopg import Connection
+from pydantic import ValidationError
 
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
 
@@ -24,6 +30,18 @@ class EngagementNotFound(LookupError):
 
 
 class AuditReplayConflict(ValueError):
+    pass
+
+
+class FindingNotFound(LookupError):
+    pass
+
+
+class FindingStatusMismatch(ValueError):
+    pass
+
+
+class FindingEvidenceMissing(LookupError):
     pass
 
 
@@ -39,11 +57,76 @@ def get_state(conn: Connection, engagement_id: UUID) -> EngagementState:
 def get_authority(conn: Connection, engagement_id: UUID) -> tuple[EngagementState, str | None]:
     row = conn.execute(
         "SELECT current_state, active_roe_manifest_hash FROM engagements WHERE id = %s",
+def get_killswitch_control(
+    conn: Connection, engagement_id: UUID,
+) -> tuple[EngagementState, int]:
+    """Return state plus the latest durable halt/reset ledger sequence.
+
+    The transition row is the transactional outbox: it commits under the same
+    engagement lock as current_state and can always rebuild the Redis latch.
+    """
+    row = conn.execute(
+        """SELECT e.current_state, COALESCE(MAX(l.seq_id) FILTER (
+                       WHERE l.payload->>'to_state' = 'HALTED_KILLSWITCH'
+                          OR l.payload->>'from_state' = 'HALTED_KILLSWITCH'
+                   ), 0)
+           FROM engagements AS e
+           LEFT JOIN immutable_audit_log AS l ON l.engagement_id = e.id
+           WHERE e.id = %s
+           GROUP BY e.id, e.current_state""",
+        (engagement_id,),
+    ).fetchone()
+    if row is None:
+        raise EngagementNotFound(engagement_id)
+    return EngagementState(row[0]), int(row[1])
+
+
+def get_control_authority(
+    conn: Connection, engagement_id: UUID,
+) -> tuple[EngagementState, int, ActivePlan | None]:
+    """Return one snapshot of state, stop epoch, and the exact active plan."""
+    row = conn.execute(
+        """SELECT e.current_state,
+                  COALESCE((SELECT MAX(l.seq_id) FILTER (
+                      WHERE l.payload->>'to_state' = 'HALTED_KILLSWITCH'
+                         OR l.payload->>'from_state' = 'HALTED_KILLSWITCH')
+                    FROM immutable_audit_log AS l WHERE l.engagement_id = e.id), 0),
+                  approved.payload, to_jsonb(p)
+           FROM engagements AS e
+           LEFT JOIN LATERAL (
+               SELECT l.payload FROM immutable_audit_log AS l
+               WHERE l.engagement_id = e.id
+                 AND l.payload->>'to_state' = 'CONTROLLED_VALIDATION'
+               ORDER BY l.seq_id DESC LIMIT 1
+           ) AS approved ON TRUE
+           LEFT JOIN validation_plans AS p
+             ON p.engagement_id = e.id
+            AND p.id = approved.payload->>'approved_plan_id'
+           WHERE e.id = %s""",
         (engagement_id,),
     ).fetchone()
     if row is None:
         raise EngagementNotFound(engagement_id)
     return EngagementState(row[0]), str(row[1]) if row[1] is not None else None
+    state, epoch, transition, document = EngagementState(row[0]), int(row[1]), row[2], row[3]
+    if state != EngagementState.CONTROLLED_VALIDATION:
+        return state, epoch, None
+    try:
+        plan_id = UUID(transition["approved_plan_id"])
+        plan_hash = transition["approved_plan_hash"]
+        plan = ValidationPlan.model_validate(document)
+    except (KeyError, TypeError, ValueError):
+        return state, epoch, None
+    if (
+        plan.id != str(plan_id)
+        or plan.engagement_id != str(engagement_id)
+        or plan.approved_action is None
+        or _hash_plan(document) != plan_hash
+    ):
+        return state, epoch, None
+    return state, epoch, ActivePlan(
+        plan_id=plan_id, plan_hash=plan_hash, action=plan.approved_action,
+    )
 
 
 def read_ledger(conn: Connection, engagement_id: UUID, since: int) -> list[LedgerRecord]:
@@ -69,7 +152,18 @@ def hash_record(previous_hash: str, event: TransitionEvent | RecordedAuditEvent)
     return hashlib.sha256(bytes.fromhex(previous_hash) + payload.encode("utf-8")).hexdigest()
 
 
-def _require_approved_plan(conn: Connection, engagement_id: UUID, event: TransitionEvent) -> None:
+def _hash_plan(document: object) -> str:
+    normalized = ValidationPlan.model_validate(document).model_dump(mode="json")
+    canonical = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _require_approved_plan(
+    conn: Connection, engagement_id: UUID, event: TransitionEvent,
+    trusted_keys: Mapping[str, Ed25519PublicKey],
+) -> None:
     if event.approved_plan_id is None or event.approved_plan_hash is None:
         raise TransitionDenied(Reason.PLAN_BINDING_REQUIRED, 422)
     # The frozen composite key uses text for the plan ID. Resolve the signed
@@ -81,12 +175,27 @@ def _require_approved_plan(conn: Connection, engagement_id: UUID, event: Transit
     ).fetchone()
     if row is None:
         raise TransitionDenied(Reason.PLAN_NOT_FOUND, 404)
-    # Lock the reviewed row through the state change and ledger commit. Hash
-    # every column, including both approval records and any explicit nulls.
-    canonical = json.dumps(row[0], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                           allow_nan=False).encode("utf-8")
-    if hashlib.sha256(canonical).hexdigest() != event.approved_plan_hash:
+    try:
+        plan = ValidationPlan.model_validate(row[0])
+    except ValidationError as exc:
+        raise TransitionDenied(Reason.PLAN_APPROVAL_INVALID, 422) from exc
+    # Normalize through the wire contract before hashing so the operator's
+    # listed plan and PostgreSQL's JSON representation have identical bytes.
+    # The database trigger keeps this exact row immutable after ledger append.
+    if _hash_plan(plan) != event.approved_plan_hash:
         raise TransitionDenied(Reason.PLAN_HASH_MISMATCH, 409)
+    if plan.approved_action is None:
+        raise TransitionDenied(Reason.PLAN_ACTION_REQUIRED, 422)
+    for approval in (plan.approver_sig, plan.second_approver_sig):
+        if approval is None:
+            continue
+        key = trusted_keys.get(approval.signer_id)
+        try:
+            if key is None:
+                raise InvalidSignature
+            key.verify(bytes.fromhex(approval.signature), plan.approved_action.canonical_envelope())
+        except (InvalidSignature, ValueError) as exc:
+            raise TransitionDenied(Reason.PLAN_APPROVAL_INVALID, 403) from exc
 
 
 def _require_roe_manifest(conn: Connection, engagement_id: UUID, event: TransitionEvent) -> str:
@@ -164,6 +273,55 @@ def record_audit_event(
         ), True
 
 
+def record_finding_promotion(
+    conn: Connection, engagement_id: UUID, finding_id: str,
+    expected_status: FindingStatus, new_status: FindingStatus,
+    evidence_sha256: str | None, evidence_record_hash: str | None,
+    event: AuditEvent, key: UUID,
+) -> LedgerRecord:
+    """Append the human audit and change status in one PostgreSQL transaction."""
+    with conn.transaction():
+        # This append takes the engagement lock first, preserving the ledger's
+        # global lock order. Any later refusal rolls the append back with status.
+        receipt, created = record_audit_event(conn, engagement_id, event, key)
+        row = conn.execute(
+            """SELECT status, status_event_id FROM findings
+               WHERE engagement_id = %s AND id = %s FOR UPDATE""",
+            (engagement_id, finding_id),
+        ).fetchone()
+        if row is None:
+            raise FindingNotFound(finding_id)
+        current_status, current_event_id = FindingStatus(row[0]), row[1]
+
+        if not created:
+            if current_status == new_status and current_event_id == key:
+                return receipt
+            raise AuditReplayConflict(key)
+        if current_status != expected_status:
+            raise FindingStatusMismatch(current_status)
+
+        if new_status != FindingStatus.HYPOTHESIS:
+            if evidence_sha256 is None or evidence_record_hash is None:
+                raise FindingEvidenceMissing(finding_id)
+            linked = conn.execute(
+                """SELECT 1 FROM finding_evidence_receipts AS r
+                   JOIN verified_finding_evidence AS e USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
+                   WHERE engagement_id = %s AND finding_id = %s
+                     AND sha256 = %s AND record_hash = %s
+                   LIMIT 1 FOR SHARE OF r""",
+                (engagement_id, finding_id, evidence_sha256, evidence_record_hash),
+            ).fetchone()
+            if linked is None:
+                raise FindingEvidenceMissing(finding_id)
+
+        conn.execute(
+            """UPDATE findings SET status = %s, status_event_id = %s
+               WHERE engagement_id = %s AND id = %s""",
+            (new_status, key, engagement_id, finding_id),
+        )
+        return receipt
+
+
 def record_review_transition(
     conn: Connection, engagement_id: UUID, event: TransitionEvent,
     trusted_keys: Mapping[str, Ed25519PublicKey],
@@ -192,6 +350,7 @@ def record_review_transition(
             _require_roe_manifest(conn, engagement_id, event)
             if event.to_state == EngagementState.ROE_LOCKED else None
         )
+            _require_approved_plan(conn, engagement_id, event, trusted_keys)
         previous = _tail_hash(conn, engagement_id) or GENESIS_HASH
         digest = hash_record(previous, event)
         conn.execute(

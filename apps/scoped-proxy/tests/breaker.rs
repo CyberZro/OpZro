@@ -8,7 +8,7 @@ pub mod policy_client;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
-use breaker::{AccountingError, Breaker, complete_reservation};
+use breaker::{AccountingError, Breaker, cancel_reservation, complete_reservation};
 use mock_redis::{MockRedis, Subscription};
 use policy_client::PolicyClient;
 use serde_json::json;
@@ -87,7 +87,10 @@ impl MockM2 {
     async fn start() -> (Self, PolicyClient) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_killswitch_token("breaker-stop-token")
+            .unwrap();
         (Self(listener), client)
     }
 
@@ -105,13 +108,20 @@ impl MockM2 {
                 line,
                 format!("POST /engagements/{id}/killswitch HTTP/1.1\r\n")
             );
+            let mut authorization = None;
             loop {
                 line.clear();
                 assert!(conn.read_line(&mut line).await.unwrap() > 0);
                 if line == "\r\n" {
                     break;
                 }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = Some(value.trim().to_owned());
+                }
             }
+            assert_eq!(authorization.as_deref(), Some("Bearer breaker-stop-token"));
             conn.into_inner()
         })
         .await
@@ -290,7 +300,7 @@ async fn reply_snapshot(conn: &mut BufReader<TcpStream>, id: Uuid, raw: &str, re
 }
 
 #[tokio::test]
-async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
+async fn immediate_observation_and_redis_settlement_are_each_exactly_once() {
     let (m2, policy) = MockM2::start().await;
     let redis_pubsub = MockRedis::start().await;
     let breaker = Breaker::default();
@@ -304,6 +314,10 @@ async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
     let threshold = NonZeroU64::new(2).unwrap();
     let mut stored = json!({"credit":120021,"at_us":1750000000000017_i64,"rate":2,"active_workers":2,"errors_5xx":7});
     for (receipt, duplicate) in [(first, false), (first, true), (second, false)] {
+        if !duplicate {
+            breaker.observe_unsettled_final_status(id, receipt, 503, threshold, &policy);
+            assert!(breaker.settlement_pending(id));
+        }
         let handle_cas = async {
             let mut conn = BufReader::new(listener.accept().await.unwrap().0);
             let workers = stored["active_workers"].as_u64().unwrap();
@@ -326,10 +340,7 @@ async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
                 conn.get_mut().write_all(b"+ok\r\n").await.unwrap();
             }
         };
-        let (settled, ()) = tokio::join!(
-            breaker.settle(&account, &policy, id, receipt, 503, threshold),
-            handle_cas,
-        );
+        let (settled, ()) = tokio::join!(breaker.settle(&account, id, receipt, 503), handle_cas,);
         assert_eq!(
             settled,
             if duplicate {
@@ -338,6 +349,7 @@ async fn redis_settlement_consumes_a_receipt_before_counting_the_status() {
                 Ok(())
             }
         );
+        assert!(!breaker.settlement_pending(id));
         assert_eq!(breaker.blocked(id), receipt == second);
     }
     let halt = m2.accept_stop(id, &breaker).await;
@@ -384,6 +396,27 @@ async fn malformed_accounting_and_invalid_status_never_consume_receipts() {
         });
         assert_eq!(result, Err(AccountingError::InvalidState));
     }
+}
+
+#[tokio::test]
+async fn changed_epoch_cancellation_releases_worker_without_fabricating_status() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let client =
+        redis::Client::open(format!("redis://{}/", listener.local_addr().unwrap())).unwrap();
+    let id = Uuid::from_u128(31);
+    let receipt = Uuid::from_u128(32);
+    let raw = r#"{"credit":1000000,"at_us":1,"rate":2,"active_workers":1,"errors_5xx":7}"#;
+    let (result, ()) = tokio::join!(cancel_reservation(&client, id, receipt), async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        reply_snapshot(&mut conn, id, raw, 1).await;
+        let cas = redis_eval(&mut conn).await;
+        let updated: serde_json::Value = serde_json::from_str(&cas[5]).unwrap();
+        assert_eq!(updated["active_workers"], 0);
+        assert_eq!(updated["errors_5xx"], 7);
+        assert_eq!(cas[6], receipt.to_string());
+        conn.get_mut().write_all(b"+ok\r\n").await.unwrap();
+    });
+    assert_eq!(result, Ok(()));
 }
 
 #[tokio::test]

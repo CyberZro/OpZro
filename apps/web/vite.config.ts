@@ -12,7 +12,7 @@ const localServices = {
 const exposedRoutes = {
   orchestrator: /^(?:GET \/engagements\/[0-9a-f-]{36}\/(?:state|ledger|findings)|POST \/engagements\/[0-9a-f-]{36}\/(?:transition|killswitch))$/,
   graph: /^POST \/(?:paths|tier0-reach)$/,
-  evidence: /^GET \/(?:findings\/[^/?#]+\/evidence|artifacts\/[0-9a-f]{64})$/,
+  evidence: /^GET \/(?:findings\/[^/?#]+\/evidence|engagements\/[0-9a-f-]{36}\/artifacts\/[0-9a-f]{64})$/,
   report: /^POST \/render$/,
 }
 
