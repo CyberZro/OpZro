@@ -129,6 +129,19 @@ plan receives 404 `PLAN_NOT_FOUND`. A stale digest receives 409
 
 The frozen database uses a text plan key. ADR-0019 references the canonical
 lowercase, hyphenated UUID spelling of that key. Legacy text IDs remain
+listable. An activatable row additionally carries `approved_action` and
+`action_digest`. The action binds scheme, normalized authority and explicit
+port, method, raw path/query, canonical end-to-end header bytes, body SHA-256,
+expected delta, maximum executions, expiry, and nonce. Each required approver
+signs the raw 32-byte action digest. M2 verifies those signatures before the
+transition, while the transition signer binds the complete plan row.
+
+`GET /engagements/{id}/active-plan` succeeds only in `CONTROLLED_VALIDATION`
+when the current plan row still matches the plan hash in the latest transition.
+M3 and M4 use this live binding on every admission. Legacy or proposal rows with
+no action remain listable but receive `PLAN_ACTION_REQUIRED` if submitted for
+activation. Ledger verification uses historical event payloads and needs no
+live plan lookup.
 listable. The signed row covers `engagement_id`, `id`, `blast_radius`,
 `approved_action`, `approver_sig`, and `second_approver_sig`. The action binds
 scheme, normalized authority and explicit port, raw path and query, method,

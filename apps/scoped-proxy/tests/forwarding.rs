@@ -34,6 +34,8 @@ use tokio_rustls::{
 use uuid::Uuid;
 
 const ID: &str = "fb66cc64-81d2-4a0e-94db-324575c967c1";
+const PLAN_ID: &str = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1";
+const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 const LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
@@ -157,6 +159,13 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                             })
                             .to_string()
                             .into_bytes(),
+                    ),
+                    "state" if wire.line.contains("/active-plan ") => (
+                        200,
+                        json!({"plan":{"id":PLAN_ID},"approved_plan_hash":PLAN_HASH})
+                            .to_string()
+                            .into_bytes(),
+                    ),
                     "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
                         headers.push((
                             "X-Killswitch-Epoch",
@@ -581,6 +590,8 @@ impl Fixture {
             path.split('?').next().unwrap()
         );
         assert_eq!(state.evaluations[0]["request"]["path_and_query"], path);
+        assert_eq!(state.evaluations[0]["request"]["approved_plan_id"], PLAN_ID);
+        assert_eq!(state.evaluations[0]["request"]["approved_plan_hash"], PLAN_HASH);
         assert_eq!(state.evaluations[0]["request"]["headers"], json!([]));
         assert_eq!(
             state.evaluations[0]["request"]["body_sha256"],

@@ -35,6 +35,9 @@ pub enum EvaluationError {
     Unavailable,
 }
 
+pub struct ApprovedPlanBinding {
+    pub id: Uuid,
+    pub digest: String,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub id: Uuid,
@@ -117,13 +120,26 @@ impl BoundManifest {
     }
 }
 
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct PolicyHeader {
+    pub name: String,
+    pub value_hex: String,
+}
+
 #[derive(Serialize)]
 pub struct PolicyRequest<'a> {
     pub method: &'a str,
+    pub scheme: &'a str,
+    pub authority: &'a str,
     pub host: &'a str,
     pub ip: IpAddr,
     pub path: &'a str,
+    pub path_and_query: &'a str,
+    pub headers: &'a [PolicyHeader],
+    pub body_sha256: &'a str,
     pub ts: &'a str,
+    pub approved_plan_id: Uuid,
+    pub approved_plan_hash: &'a str,
     pub scheme: &'a str,
     pub authority: &'a str,
     pub path_and_query: &'a str,
@@ -480,6 +496,20 @@ impl PolicyClient {
         }
     }
 
+    /// Resolve the plan selected by the current signed validation transition.
+    /// M3 independently resolves and compares the same binding before reserving.
+    pub async fn active_plan(&self, id: Uuid) -> Result<ApprovedPlanBinding, StateError> {
+        #[derive(Deserialize)]
+        struct ActivePlan {
+            plan: Plan,
+            approved_plan_hash: String,
+        }
+        #[derive(Deserialize)]
+        struct Plan {
+            id: Uuid,
+        }
+        let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/active-plan"));
     /// Read the durable M2 state together with its halt/reset ledger epoch.
     /// Missing, duplicated, or malformed epoch metadata cannot authorize egress.
     pub async fn control_state(&self, id: Uuid) -> Result<ControlState, StateError> {
@@ -501,6 +531,26 @@ impl PolicyClient {
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
+        match response.status() {
+            StatusCode::OK => (),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+                return Err(StateError::PreconditionFailed);
+            }
+            _ => return Err(StateError::Unavailable),
+        }
+        let active: ActivePlan = read_json(response).await.ok_or(StateError::Unavailable)?;
+        if active.approved_plan_hash.len() != 64
+            || !active
+                .approved_plan_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(StateError::Unavailable);
+        }
+        Ok(ApprovedPlanBinding {
+            id: active.plan.id,
+            digest: active.approved_plan_hash,
+        })
         if response.status() == StatusCode::LOCKED {
             return Err(StateError::PreconditionFailed);
         }
@@ -694,7 +744,8 @@ impl PolicyClient {
             let event_id = Uuid::new_v4();
             let payload = serde_json::json!({
                 "reason": decision.reason, "method": request.method, "host": request.host,
-                "manifest_hash": manifest.digest
+                "manifest_hash": manifest.digest, "approved_plan_id": request.approved_plan_id,
+                "approved_plan_hash": request.approved_plan_hash,
             });
             if let Err(error) = self
                 .audit_event(manifest.engagement_id, event_id, "POLICY_DENIED", payload)

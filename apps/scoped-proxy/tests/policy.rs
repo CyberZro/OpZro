@@ -68,7 +68,9 @@ async fn records_policy_denial_for_the_bound_engagement() {
     assert_eq!(
         audit["payload"],
         json!({
-            "manifest_hash":digest, "reason":"SCOPE_DENIED", "method":input.method, "host":input.host
+            "manifest_hash":digest, "reason":"SCOPE_DENIED", "method":input.method,
+            "host":input.host, "approved_plan_id":input.approved_plan_id,
+            "approved_plan_hash":input.approved_plan_hash,
         })
     );
 }
@@ -148,10 +150,17 @@ fn fixture_manifest() -> (String, Vec<u8>) {
 fn request() -> PolicyRequest<'static> {
     PolicyRequest {
         method: "GET",
+        scheme: "https",
+        authority: "api.staging.example.com:443",
         host: "api.staging.example.com",
         ip: "198.51.100.21".parse().unwrap(),
         path: "/public",
+        path_and_query: "/public?view=full",
+        headers: &[],
+        body_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         ts: "2026-12-02T12:00:00Z",
+        approved_plan_id: Uuid::parse_str("4a39f7b5-a07a-47b9-b449-f20c2b7994d1").unwrap(),
+        approved_plan_hash: "abababababababababababababababababababababababababababababababab",
         scheme: "https",
         authority: "api.staging.example.com:443",
         path_and_query: "/public?sample=1",
@@ -200,10 +209,40 @@ async fn sends_exact_evaluation_and_returns_reservation() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&call.body).unwrap(),
         json!({
+            "manifest_hash": digest,
+            "request": {
+                "method":"GET", "scheme":"https", "authority":"api.staging.example.com:443",
+                "host":"api.staging.example.com", "ip":"198.51.100.21", "path":"/public",
+                "path_and_query":"/public?view=full", "headers":[],
+                "body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "ts":"2026-12-02T12:00:00Z",
+                "approved_plan_id":"4a39f7b5-a07a-47b9-b449-f20c2b7994d1",
+                "approved_plan_hash":"abababababababababababababababababababababababababababababababab"
+            }
             "manifest_hash": digest, "approved_plan_id": PLAN_ID, "approved_plan_hash": PLAN_HASH,
             "request": {"method":"GET","host":"api.staging.example.com","ip":"198.51.100.21","path":"/public","ts":"2026-12-02T12:00:00Z","scheme":"https","authority":"api.staging.example.com:443","path_and_query":"/public?sample=1","headers":[],"body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","request_digest":"1111111111111111111111111111111111111111111111111111111111111111"}
         })
     );
+}
+
+#[tokio::test]
+async fn resolves_the_ledger_bound_active_plan() {
+    let plan_id = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1";
+    let digest = "ab".repeat(32);
+    let (origin, mut calls) = service(
+        StatusCode::OK,
+        json!({"plan":{"id":plan_id,"other":"ignored"},"approved_plan_hash":digest}).to_string(),
+        &[],
+    )
+    .await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    let binding = client
+        .active_plan(Uuid::parse_str(ID).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(binding.id, Uuid::parse_str(plan_id).unwrap());
+    assert_eq!(binding.digest, digest);
+    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/active-plan"));
 }
 
 #[test]

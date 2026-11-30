@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from redis import Redis
 
-from ledger import GENESIS_HASH, get_state, hash_record, read_ledger, record_review_transition
+from ledger import GENESIS_HASH, get_active_plan, get_state, hash_record, read_ledger, record_review_transition
 from main import create_app
 from roe_helpers import seed_manifest
 from state_machine import Reason, TransitionDenied
@@ -65,6 +65,31 @@ def transition_request(
     )})
 
 
+def seed_plan(
+    db: psycopg.Connection, engagement: UUID, key: Ed25519PrivateKey,
+) -> tuple[UUID, str]:
+    """Independently sign the action digest and hash the complete stored row."""
+    plan_id = uuid4()
+    action = {
+        "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
+        "path_and_query": "/v1/report?format=json", "headers": [],
+        "body_sha256": hashlib.sha256(b"").hexdigest(),
+        "expected_delta": "Read the approved report", "max_executions": 1,
+        "expires_at": "2030-01-01T00:00:00Z", "nonce": str(uuid4()),
+    }
+    action_bytes = json.dumps(action, sort_keys=True, separators=(",", ":")).encode()
+    action_digest = hashlib.sha256(action_bytes).hexdigest()
+    approver = {"signer_id": "scope-reviewer", "signature": key.sign(bytes.fromhex(action_digest)).hex()}
+    db.execute(
+        """INSERT INTO validation_plans
+               (engagement_id, id, blast_radius, approved_action, action_digest, approver_sig)
+           VALUES (%s, %s, 'READ_ONLY', %s::jsonb, %s, %s::jsonb)""",
+        (engagement, str(plan_id), json.dumps(action), action_digest, json.dumps(approver)),
+    )
+    plan = {
+        "engagement_id": str(engagement), "id": str(plan_id), "blast_radius": "READ_ONLY",
+        "approved_action": action, "action_digest": action_digest,
+        "approver_sig": approver, "second_approver_sig": None,
 def seed_plan(db: psycopg.Connection, engagement: UUID) -> tuple[UUID, str]:
     """Independently compute the digest of the exact action-bearing plan row."""
     plan_id = uuid4()
@@ -266,7 +291,8 @@ def test_all_running_nonstop_handoffs(
         connection.execute("INSERT INTO engagements (id, current_state) VALUES (%s, %s)", (engagement, source))
         roe_hash = seed_manifest(connection, engagement) if destination == EngagementState.ROE_LOCKED else None
         plan_id, plan_hash = (
-            seed_plan(connection, engagement) if destination == EngagementState.CONTROLLED_VALIDATION
+            seed_plan(connection, engagement, key)
+            if destination == EngagementState.CONTROLLED_VALIDATION
             else (None, None)
         )
         event = transition_request(
@@ -449,9 +475,12 @@ def test_active_validation_pause_overrides_signed_plan_binding(urls: tuple[str, 
     engagement, other = uuid4(), uuid4()
     source = EngagementState.AWAITING_HITL_GATE
     destination = EngagementState.CONTROLLED_VALIDATION
+    key = Ed25519PrivateKey.generate()
     with psycopg.connect(database) as db:
         db.execute("INSERT INTO engagements (id, current_state) VALUES (%s, %s), (%s, %s)",
                    (engagement, source, other, source))
+        plan_id, plan_hash = seed_plan(db, engagement, key)
+        foreign_id, foreign_hash = seed_plan(db, other, key)
         plan_id, plan_hash = seed_plan(db, engagement)
         foreign_id, foreign_hash = seed_plan(db, other)
         actionless_id = uuid4()
@@ -521,6 +550,40 @@ def test_active_validation_pause_overrides_signed_plan_binding(urls: tuple[str, 
         assert legacy.status_code == 422 and legacy.json() == {"reason": "INVALID_EVENT"}
         assert_journal(client, database, engagement, source, [])
 
+        with psycopg.connect(database) as db:
+            legacy_id = uuid4()
+            db.execute(
+                """INSERT INTO validation_plans (engagement_id, id, blast_radius)
+                   VALUES (%s, %s, 'READ_ONLY')""",
+                (engagement, str(legacy_id)),
+            )
+            row = db.execute(
+                "SELECT to_jsonb(p) FROM validation_plans AS p WHERE engagement_id = %s AND id = %s",
+                (engagement, str(legacy_id)),
+            ).fetchone()
+            assert row is not None
+            legacy_hash = hashlib.sha256(json.dumps(
+                row[0], sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+        reject(approval(legacy_id, legacy_hash), 422, "PLAN_ACTION_REQUIRED")
+
+        with psycopg.connect(database) as db:
+            db.execute(
+                """UPDATE validation_plans
+                   SET approver_sig = jsonb_set(approver_sig, '{signature}', to_jsonb(%s::text))
+                   WHERE engagement_id = %s AND id = %s""",
+                ("00" * 64, engagement, str(plan_id)),
+            )
+            row = db.execute(
+                "SELECT to_jsonb(p) FROM validation_plans AS p WHERE engagement_id = %s AND id = %s",
+                (engagement, str(plan_id)),
+            ).fetchone()
+            assert row is not None
+            invalid_approval_hash = hashlib.sha256(json.dumps(
+                row[0], sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+        reject(approval(plan_id, invalid_approval_hash), 403, "PLAN_APPROVAL_INVALID")
+
         # A reviewer may have fetched and signed a snapshot before another writer amended the row.
         with psycopg.connect(database) as db:
             db.execute(
@@ -537,10 +600,10 @@ def test_paused_validation_does_not_consume_or_lock_plan(urls: tuple[str, str]) 
     database, _ = urls
     engagement = uuid4()
     source = EngagementState.AWAITING_HITL_GATE
+    key = Ed25519PrivateKey.generate()
     with psycopg.connect(database) as db:
         db.execute("INSERT INTO engagements (id, current_state) VALUES (%s, %s)", (engagement, source))
-        plan_id, plan_hash = seed_plan(db, engagement)
-    key = Ed25519PrivateKey.generate()
+        plan_id, plan_hash = seed_plan(db, engagement, key)
     event = transition_request(engagement, source, EngagementState.CONTROLLED_VALIDATION, key,
                                plan_id=plan_id, plan_hash=plan_hash)
     with psycopg.connect(database, autocommit=True) as connection:
@@ -565,6 +628,9 @@ def test_paused_validation_does_not_consume_or_lock_plan(urls: tuple[str, str]) 
             editor.execute(update, (engagement, str(plan_id)))
         receipt, = read_ledger(editor, engagement, 0)
         assert receipt.event == event
+        with pytest.raises(TransitionDenied) as denied:
+            get_active_plan(editor, engagement, {event.actor_id: key.public_key()})
+        assert denied.value.reason == Reason.PLAN_HASH_MISMATCH
 
 
 @pytest.mark.parametrize(
@@ -590,8 +656,10 @@ def test_paused_validation_does_not_consume_or_lock_plan(urls: tuple[str, str]) 
 def test_full_signed_assessment_progression(urls: tuple[str, str], states: list[EngagementState]) -> None:
     database, redis = urls
     engagement = uuid4()
+    key = Ed25519PrivateKey.generate()
     with psycopg.connect(database) as db:
         db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        plan_id, expected_plan_hash = seed_plan(db, engagement, key)
         roe_hash = seed_manifest(db, engagement)
         plan_id, expected_plan_hash = seed_plan(db, engagement)
     key = Ed25519PrivateKey.generate()
@@ -624,6 +692,9 @@ def test_full_signed_assessment_progression(urls: tuple[str, str], states: list[
             assert response.status_code == 200, response.text
             if needs_plan:
                 previous_approval = event
+                active = client.get(f"/engagements/{engagement}/active-plan")
+                assert active.status_code == 200
+                assert active.json() == {"plan": plan, "approved_plan_hash": plan_hash}
             events.append(event)
             records = assert_journal(client, database, engagement, destination, events, key)
             assert response.json() == {

@@ -102,6 +102,7 @@ def list_findings(id: UUID, resources: Resources) -> list[Finding]:
 @router.get("/{id}/plans")
 def list_plans(id: UUID, resources: Resources) -> list[ValidationPlan]:
     return _list_rows(resources, id, """
+        SELECT id, engagement_id::text, blast_radius, approved_action, action_digest,
         SELECT id, engagement_id::text, blast_radius, approved_action,
                approver_sig::jsonb, second_approver_sig::jsonb
         FROM validation_plans WHERE engagement_id = %s ORDER BY id COLLATE "C"

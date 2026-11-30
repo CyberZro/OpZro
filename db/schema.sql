@@ -91,6 +91,9 @@ CREATE TABLE validation_plans (
     engagement_id uuid NOT NULL REFERENCES engagements (id),
     id text NOT NULL CHECK (id <> ''),
     blast_radius blast_radius NOT NULL,
+    -- Null only for legacy/proposed rows, which M2 refuses to activate.
+    approved_action jsonb,
+    action_digest char(64) CHECK (action_digest ~ '^[0-9a-f]{64}$'),
     approved_action jsonb CHECK (approved_action IS NULL OR (
         jsonb_typeof(approved_action) = 'object'
         AND approved_action - ARRAY[
@@ -111,12 +114,20 @@ CREATE TABLE validation_plans (
     approver_sig ed25519_signature,
     second_approver_sig ed25519_signature,
     PRIMARY KEY (engagement_id, id),
+    CHECK ((approved_action IS NULL) = (action_digest IS NULL)),
+    CHECK (approved_action IS NULL OR (
+        jsonb_typeof(approved_action) = 'object' AND approver_sig IS NOT NULL
+    ) IS TRUE),
     CHECK (blast_radius <> 'DESTRUCTIVE' OR (
         approver_sig IS NOT NULL AND second_approver_sig IS NOT NULL
         AND approver_sig ->> 'signer_id' <> second_approver_sig ->> 'signer_id'
         AND approver_sig ->> 'signature' <> second_approver_sig ->> 'signature'
     ))
 );
+
+CREATE UNIQUE INDEX validation_plans_action_nonce_idx
+    ON validation_plans ((approved_action ->> 'nonce'))
+    WHERE approved_action IS NOT NULL;
 
 CREATE TABLE attack_chains (
     engagement_id uuid NOT NULL REFERENCES engagements (id),
