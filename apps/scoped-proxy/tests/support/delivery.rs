@@ -188,6 +188,11 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                         (
                             200,
                             json!({
+                                "state":"CONTROLLED_VALIDATION",
+                                "roe_manifest_hash":state.manifest_hash.clone(),
+                            })
+                            .to_string()
+                            .into_bytes(),
                                 "state":"EVIDENCE_VERIFICATION",
                                 "roe_manifest_hash":state.manifest_hash.clone(),
                             })

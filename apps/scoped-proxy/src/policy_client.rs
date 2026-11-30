@@ -491,6 +491,19 @@ impl PolicyClient {
             | "CONTROLLED_VALIDATION"
             | "EVIDENCE_VERIFICATION"
             | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION"
+                if expected_manifest_hash.is_some()
+                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
+            {
+                Ok(())
+            }
+            "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
+            | "CONTROLLED_VALIDATION"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
             | "RETEST_VERIFICATION" => Err(StateError::Unavailable),
             _ => Err(StateError::Unavailable),
         }

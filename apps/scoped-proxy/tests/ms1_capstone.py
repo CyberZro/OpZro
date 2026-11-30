@@ -504,7 +504,8 @@ def main() -> int:
             for source, target in zip(chain, chain[1:]):
                 event = TransitionEvent(event_id=str(uuid.uuid4()), engagement_id=engagement,
                     from_state=source, to_state=target, actor_type=ActorType.HUMAN_OPERATOR,
-                    actor_id=operator, occurred_at=datetime.now(timezone.utc))
+                    actor_id=operator, occurred_at=datetime.now(timezone.utc),
+                    roe_manifest_hash=digest if target == EngagementState.ROE_LOCKED else None)
                 signed = event.model_copy(update={"hitl_signature": Ed25519Signature(
                     signer_id=operator, signature=keys.sign(event.canonical_envelope()).hex())})
                 if source == EngagementState.INIT_SCOPING:

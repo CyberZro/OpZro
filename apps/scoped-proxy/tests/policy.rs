@@ -376,6 +376,7 @@ async fn gates_before_lock_and_after_halt_or_closure() {
             "CONTROLLED_VALIDATION",
             Some(digest.as_str()),
             Some(digest.as_str()),
+            Ok(()),
             Err(StateError::PreconditionFailed),
         ),
         (

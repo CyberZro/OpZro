@@ -9,6 +9,11 @@ from uuid import UUID, uuid4
 from contracts.events import ActorType, AuditEvent, EngagementState, RecordedAuditEvent, TransitionEvent
 from contracts.findings import FindingStatus
 from contracts.ledger import LedgerRecord
+from contracts.roe import RoeManifest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from psycopg import Connection
+from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 from contracts.plans import ValidationPlan
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -270,6 +275,24 @@ def get_active_plan(
             key.verify(bytes.fromhex(approval.signature), plan.approved_action.canonical_envelope())
         except (InvalidSignature, ValueError) as exc:
             raise TransitionDenied(Reason.PLAN_APPROVAL_INVALID, 403) from exc
+
+
+def _require_roe_manifest(conn: Connection, engagement_id: UUID, event: TransitionEvent) -> str:
+    if event.roe_manifest_hash is None:
+        raise TransitionDenied(Reason.ROE_BINDING_REQUIRED, 422)
+    row = conn.execute(
+        "SELECT roe_manifest FROM engagements WHERE id = %s", (engagement_id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise TransitionDenied(Reason.ROE_MANIFEST_NOT_FOUND, 404)
+    try:
+        document = RoeManifest.model_validate(row[0]).model_dump_json()
+    except (ValidationError, PydanticSerializationError) as exc:
+        raise TransitionDenied(Reason.INVALID_MANIFEST, 422) from exc
+    digest = hashlib.sha256(document.encode("utf-8")).hexdigest()
+    if digest != event.roe_manifest_hash:
+        raise TransitionDenied(Reason.ROE_MANIFEST_HASH_MISMATCH, 409)
+    return digest
 
 
 def _require_roe_manifest(conn: Connection, engagement_id: UUID, event: TransitionEvent) -> str:

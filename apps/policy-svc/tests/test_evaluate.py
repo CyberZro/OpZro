@@ -311,6 +311,8 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
 
     def fixture_state(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/engagements/{engagement}/authority"
+        return sandbox.ready(request)
         assert request.url.path == f"/engagements/{engagement}/active-plan"
         assert request.url.path == f"/engagements/{engagement}/authority"
         return sandbox.ready(request)
@@ -601,6 +603,7 @@ def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
     _, digest = sandbox.provision()
     with sandbox.service(state=lambda _: httpx.Response(200, json={
         "state": state, "roe_manifest_hash": digest,
+    })) as client:
     }), bypass_pause=False) as client:
     with sandbox.service(state=lambda _: httpx.Response(
         200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
@@ -613,12 +616,19 @@ def test_authority_digest_mismatch_denies(sandbox: Sandbox, authority_hash: str 
     _, digest = sandbox.provision()
     with sandbox.service(state=lambda _: httpx.Response(200, json={
         "state": "CONTROLLED_VALIDATION", "roe_manifest_hash": authority_hash,
+    })) as client:
     }), bypass_pause=False) as client:
         denied = client.post("/evaluate", json=envelope(digest))
         decision(denied, False)
         assert denied.json()["reason"] == "STATE_DENIED"
 
 
+def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    state = "CONTROLLED_VALIDATION"
+    with sandbox.service(state=lambda _: httpx.Response(200, json={
+        "state": state, "roe_manifest_hash": digest,
+    })) as client:
 def test_matching_authority_stays_paused_without_reservation(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision()
     state = "CONTROLLED_VALIDATION"

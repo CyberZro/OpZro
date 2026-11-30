@@ -143,6 +143,14 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                             wire.header("Authorization"),
                             Some("Bearer forwarding-fixture")
                         );
+                        (
+                            200,
+                            json!({
+                                "state":"CONTROLLED_VALIDATION",
+                                "roe_manifest_hash":state.manifest_hash.clone(),
+                            })
+                            .to_string()
+                            .into_bytes(),
                         state.authority_checks += 1;
                         let authority_state = if state.pause_on_final_admission
                             && state.authority_checks > 1

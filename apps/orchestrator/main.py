@@ -62,6 +62,11 @@ class ActivePlanResponse(BaseModel):
     approved_plan_hash: str
 
 
+class AuthorityResponse(BaseModel):
+    state: EngagementState
+    roe_manifest_hash: Sha256Hex | None
+
+
 class TransitionError(BaseModel):
     reason: Reason
 
@@ -283,6 +288,12 @@ def create_app(
             plan, digest = get_active_plan(conn, id, keys)
         return ActivePlanResponse(plan=plan, approved_plan_hash=digest)
 
+    @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
+    def authority(id: UUID, resources: Resources) -> AuthorityResponse:
+        with resources.database.connection() as conn:
+            state, manifest_hash = get_authority(conn, id)
+        return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
+
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
                since: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0) -> list[LedgerRecord]:
@@ -428,6 +439,9 @@ def create_app(
                 "model": TransitionError,
                 "description": "A transition or plan-approval signature is missing or invalid.",
             },
+            404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
             404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
             409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
             422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or incomplete plan action/binding."},
@@ -450,6 +464,9 @@ def create_app(
     ) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
+        Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
+        requires a trusted human signature, including manual reset after a halt.
+        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Entry to ROE_LOCKED and COMPLETED_ARCHIVED requires a trusted human
         signature, including manual reset after a halt. Entry to
         CONTROLLED_VALIDATION remains fail-closed with TRANSITION_UNAVAILABLE.

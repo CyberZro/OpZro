@@ -391,6 +391,7 @@ async fn audit_outage_leaves_pre_200_rejection_in_the_durable_outbox() {
         let caller = gateway.request(true, &[ID]).await;
         let mut state = gateway.state_call().await;
         let body = json!({
+            "state":"CONTROLLED_VALIDATION",
             "state":"EVIDENCE_VERIFICATION",
             "roe_manifest_hash":&gateway.manifest_hash,
         })

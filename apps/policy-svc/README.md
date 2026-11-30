@@ -1,6 +1,10 @@
 # Policy admission and settlement
 
 Admission still reads and SHA-256 verifies the active manifest file on every
+request, then checks fresh Redis state/time and M2 authority. The authenticated
+authority response must report `CONTROLLED_VALIDATION` and the same manifest
+digest selected by the request; missing or mismatched bindings deny before a
+reservation. Admission obtains
 request, then checks fresh Redis state/time and M2's active validation plan. Admission obtains
 request, then checks fresh Redis state/time and M2 authority. The authenticated
 authority response is compared with the request's manifest digest, but active

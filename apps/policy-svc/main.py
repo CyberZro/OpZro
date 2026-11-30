@@ -862,6 +862,13 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
     return Decision(allow=True, reason="ALLOWED")
 
 
+def check_state(
+    orchestrator: httpx.Client, engagement_id: str, manifest_hash: str,
+) -> Decision | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
+        return Decision(reason="INVALID_ENGAGEMENT_ID")
+    try:
+        answer = orchestrator.get(f"/engagements/{engagement_id}/authority")
 def check_plan(
     orchestrator: httpx.Client, engagement_id: str, request: HttpRequest,
 ) -> Decision | PlanAuthorization:
@@ -933,6 +940,10 @@ def check_state(
     return Decision(reason="STATE_DENIED")
     # This API evaluates client-target traffic. Active validation requires
     # human approval in M2. A missing or unrecognized state denies admission.
+    if state != {
+        "state": EngagementState.CONTROLLED_VALIDATION,
+        "roe_manifest_hash": manifest_hash,
+    }:
     if state.state != EngagementState.CONTROLLED_VALIDATION:
         return Decision(reason="STATE_DENIED")
     epochs = answer.headers.get_list(KILLSWITCH_EPOCH_HEADER)
@@ -1120,6 +1131,8 @@ def create_app(
             decision, reservation, epoch = store.reserve_authorized(
                 manifest.engagement_id, manifest.traffic_constraints.max_requests_per_second, judge,
                 authority=services.authority,
+                state_check=lambda: check_state(
+                    services.orchestrator, manifest.engagement_id, evaluation.manifest_hash,
                 state_check=lambda: check_plan(
                     services.orchestrator, manifest.engagement_id, evaluation.request,
                 state_check=lambda: check_state(

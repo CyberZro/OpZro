@@ -470,6 +470,7 @@ def test_roe_lock_binds_manifest_and_authority_response(urls: tuple[str, str]) -
         assert record.event == event
 
 
+def test_plan_gate_rejections_preserve_state_and_ledger(urls: tuple[str, str]) -> None:
 def test_active_validation_pause_overrides_signed_plan_binding(urls: tuple[str, str]) -> None:
     database, redis = urls
     engagement, other = uuid4(), uuid4()
