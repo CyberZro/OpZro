@@ -29,6 +29,7 @@ from hypothesis import strategies as st
 from redis import Redis
 
 import main
+from main import AccountStore, create_app
 from main import AccountStore, RequestBodyLimitMiddleware, create_app
 
 ROOT = Path(__file__).resolve().parents[3]

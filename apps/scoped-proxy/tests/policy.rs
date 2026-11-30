@@ -113,6 +113,10 @@ async fn service(
                 let call = Received {
                     method: parts.method,
                     path: parts.uri.to_string(),
+                    authorization: parts
+                        .headers
+                        .get(hyper::header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap().to_owned()),
                     authorization: parts.headers.get(hyper::header::AUTHORIZATION)
                         .and_then(|value| value.to_str().ok()).map(str::to_owned),
                     body: body.collect().await.unwrap().to_bytes(),

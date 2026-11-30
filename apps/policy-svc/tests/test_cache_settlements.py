@@ -208,6 +208,7 @@ def test_cached_manifest_cannot_widen_nanosecond_window(sandbox: Sandbox) -> Non
     now = NOW
     app = create_app(manifest_dir=sandbox.directory, orchestrator_url="http://m2.invalid", opa_url=sandbox.opa,
                      redis_url=sandbox.redis_url, clock=lambda: now,
+                     transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"})))
                      transport=httpx.MockTransport(ready))
     with TestClient(app) as client:
                      transport=httpx.MockTransport(lambda _: httpx.Response(
