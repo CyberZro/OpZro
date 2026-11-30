@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from contracts.events import ActorType, AuditEvent, EngagementState, RecordedAuditEvent, TransitionEvent
+from contracts.findings import FindingStatus
 from contracts.ledger import LedgerRecord
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from psycopg import Connection
@@ -24,6 +25,18 @@ class AuditReplayConflict(ValueError):
     pass
 
 
+class FindingNotFound(LookupError):
+    pass
+
+
+class FindingStatusMismatch(ValueError):
+    pass
+
+
+class FindingEvidenceMissing(LookupError):
+    pass
+
+
 def get_state(conn: Connection, engagement_id: UUID) -> EngagementState:
     row = conn.execute(
         "SELECT current_state FROM engagements WHERE id = %s", (engagement_id,)
@@ -31,6 +44,30 @@ def get_state(conn: Connection, engagement_id: UUID) -> EngagementState:
     if row is None:
         raise EngagementNotFound(engagement_id)
     return EngagementState(row[0])
+
+
+def get_killswitch_control(
+    conn: Connection, engagement_id: UUID,
+) -> tuple[EngagementState, int]:
+    """Return state plus the latest durable halt/reset ledger sequence.
+
+    The transition row is the transactional outbox: it commits under the same
+    engagement lock as current_state and can always rebuild the Redis latch.
+    """
+    row = conn.execute(
+        """SELECT e.current_state, COALESCE(MAX(l.seq_id) FILTER (
+                       WHERE l.payload->>'to_state' = 'HALTED_KILLSWITCH'
+                          OR l.payload->>'from_state' = 'HALTED_KILLSWITCH'
+                   ), 0)
+           FROM engagements AS e
+           LEFT JOIN immutable_audit_log AS l ON l.engagement_id = e.id
+           WHERE e.id = %s
+           GROUP BY e.id, e.current_state""",
+        (engagement_id,),
+    ).fetchone()
+    if row is None:
+        raise EngagementNotFound(engagement_id)
+    return EngagementState(row[0]), int(row[1])
 
 
 def read_ledger(conn: Connection, engagement_id: UUID, since: int) -> list[LedgerRecord]:
@@ -131,6 +168,55 @@ def record_audit_event(
         return LedgerRecord(
             seq_id=row[0], event=recorded, prev_record_hash=previous, record_hash=digest,
         ), True
+
+
+def record_finding_promotion(
+    conn: Connection, engagement_id: UUID, finding_id: str,
+    expected_status: FindingStatus, new_status: FindingStatus,
+    evidence_sha256: str | None, evidence_record_hash: str | None,
+    event: AuditEvent, key: UUID,
+) -> LedgerRecord:
+    """Append the human audit and change status in one PostgreSQL transaction."""
+    with conn.transaction():
+        # This append takes the engagement lock first, preserving the ledger's
+        # global lock order. Any later refusal rolls the append back with status.
+        receipt, created = record_audit_event(conn, engagement_id, event, key)
+        row = conn.execute(
+            """SELECT status, status_event_id FROM findings
+               WHERE engagement_id = %s AND id = %s FOR UPDATE""",
+            (engagement_id, finding_id),
+        ).fetchone()
+        if row is None:
+            raise FindingNotFound(finding_id)
+        current_status, current_event_id = FindingStatus(row[0]), row[1]
+
+        if not created:
+            if current_status == new_status and current_event_id == key:
+                return receipt
+            raise AuditReplayConflict(key)
+        if current_status != expected_status:
+            raise FindingStatusMismatch(current_status)
+
+        if new_status != FindingStatus.HYPOTHESIS:
+            if evidence_sha256 is None or evidence_record_hash is None:
+                raise FindingEvidenceMissing(finding_id)
+            linked = conn.execute(
+                """SELECT 1 FROM finding_evidence_receipts AS r
+                   JOIN verified_finding_evidence AS e USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
+                   WHERE engagement_id = %s AND finding_id = %s
+                     AND sha256 = %s AND record_hash = %s
+                   LIMIT 1 FOR SHARE OF r""",
+                (engagement_id, finding_id, evidence_sha256, evidence_record_hash),
+            ).fetchone()
+            if linked is None:
+                raise FindingEvidenceMissing(finding_id)
+
+        conn.execute(
+            """UPDATE findings SET status = %s, status_event_id = %s
+               WHERE engagement_id = %s AND id = %s""",
+            (new_status, key, engagement_id, finding_id),
+        )
+        return receipt
 
 
 def record_review_transition(

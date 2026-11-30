@@ -87,15 +87,15 @@ struct Bucket {
 }
 
 /// Release exactly one M3 reservation, retaining its original rate debit.
-/// Only a confirmed Redis CAS counts as a completion. A lost acknowledgement
-/// can leave an already-consumed receipt indistinguishable from a missing one.
-pub async fn complete_reservation(
+/// An optional final status updates the breaker count; cancellation does not.
+/// Only a confirmed Redis CAS releases the worker slot.
+async fn release_reservation(
     redis: &redis::Client,
     id: Uuid,
     reservation: Uuid,
-    status: u16,
+    status: Option<u16>,
 ) -> Result<(), AccountingError> {
-    if !(200..=599).contains(&status) {
+    if status.is_some_and(|value| !(200..=599).contains(&value)) {
         return Err(AccountingError::InvalidStatus);
     }
     let key = format!("redops:policy:v1:{id}");
@@ -130,7 +130,7 @@ pub async fn complete_reservation(
                 return Err(AccountingError::MissingReceipt);
             }
             bucket.active_workers -= 1_u32;
-            if status >= 500 {
+            if status.is_some_and(|value| value >= 500) {
                 bucket.errors_5xx += 1_u32;
             }
             let updated =
@@ -158,12 +158,34 @@ pub async fn complete_reservation(
     .map_err(|_| AccountingError::Unavailable)?
 }
 
+/// Release exactly one M3 reservation after an observed final status.
+pub async fn complete_reservation(
+    redis: &redis::Client,
+    id: Uuid,
+    reservation: Uuid,
+    status: u16,
+) -> Result<(), AccountingError> {
+    release_reservation(redis, id, reservation, Some(status)).await
+}
+
+/// Release an admission whose durable epoch changed before origin work.
+/// The rate debit remains consumed, but no fabricated origin status is counted.
+pub async fn cancel_reservation(
+    redis: &redis::Client,
+    id: Uuid,
+    reservation: Uuid,
+) -> Result<(), AccountingError> {
+    release_reservation(redis, id, reservation, None).await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopNotice {
     engagement_id: Uuid,
     #[serde(rename = "state")]
     _state: StopState,
+    #[serde(default)]
+    _epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -250,6 +272,23 @@ impl Breaker {
     }
 
     pub async fn listen(&self, client: redis::Client) -> Result<(), String> {
+        self.listen_with(client, None).await
+    }
+
+    pub async fn listen_reconciled(
+        &self,
+        client: redis::Client,
+        policy: &PolicyClient,
+        engagements: &[Uuid],
+    ) -> Result<(), String> {
+        self.listen_with(client, Some((policy, engagements))).await
+    }
+
+    async fn listen_with(
+        &self,
+        client: redis::Client,
+        reconciliation: Option<(&PolicyClient, &[Uuid])>,
+    ) -> Result<(), String> {
         {
             let mut state = self.state();
             if state.subscription != Subscription::New {
@@ -267,6 +306,20 @@ impl Breaker {
         .await
         .map_err(|_| "killswitch subscription timed out")?
         .map_err(|_| "killswitch subscription failed")?;
+        // Subscribe first so a concurrent stop is queued, then reconcile every
+        // provisioned engagement from M2's durable ledger epoch before opening
+        // admission. Any unavailable authority leaves the guard fail-closed.
+        if let Some((policy, engagements)) = reconciliation {
+            for id in engagements {
+                let control = policy
+                    .control_state(*id)
+                    .await
+                    .map_err(|_| "killswitch reconciliation failed")?;
+                if control.halted() {
+                    self.state().latch(*id);
+                }
+            }
+        }
         self.state().subscription = Subscription::Ready;
 
         let mut messages = subscriber.on_message();

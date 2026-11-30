@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from contracts.events import ActorType, TransitionEvent
+from contracts.events import ActorType, Ed25519Signature, TransitionEvent
 
 
 def _decode_keys(entries: list[tuple[str, object]]) -> dict[str, Ed25519PublicKey]:
@@ -40,20 +40,30 @@ def load_operator_public_keys() -> dict[str, Ed25519PublicKey]:
         return {}
 
 
+def verify_operator_signature(
+    actor_id: str, signature: Ed25519Signature | None, envelope: bytes,
+    trusted_public_keys: Mapping[str, Ed25519PublicKey],
+) -> bool:
+    if signature is None:
+        return False
+    if signature.signer_id != actor_id:
+        return False
+    key = trusted_public_keys.get(actor_id)
+    if key is None:
+        return False
+    try:
+        key.verify(bytes.fromhex(signature.signature), envelope)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
 def verify_human_signature(
     event: TransitionEvent,
     trusted_public_keys: Mapping[str, Ed25519PublicKey],
 ) -> bool:
-    signature = event.hitl_signature
-    if event.actor_type != ActorType.HUMAN_OPERATOR or signature is None:
+    if event.actor_type != ActorType.HUMAN_OPERATOR:
         return False
-    if signature.signer_id != event.actor_id:
-        return False
-    key = trusted_public_keys.get(event.actor_id)
-    if key is None:
-        return False
-    try:
-        key.verify(bytes.fromhex(signature.signature), event.canonical_envelope())
-    except (InvalidSignature, ValueError):
-        return False
-    return True
+    return verify_operator_signature(
+        event.actor_id, event.hitl_signature, event.canonical_envelope(), trusted_public_keys,
+    )

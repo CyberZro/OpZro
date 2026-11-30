@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
@@ -56,6 +57,7 @@ class TestSession:
     report_id: str
     signer_path: Path
     audit_token: str
+    stop_token: str
     public_key: str
 
 
@@ -115,6 +117,7 @@ def start_session(stack: ExitStack, work_dir: Path) -> tuple[TestSession, Ed2551
         report_id=str(uuid4()),
         signer_path=signer_path,
         audit_token=secrets.token_urlsafe(24),
+        stop_token=secrets.token_urlsafe(24),
         public_key=key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex(),
     )
     with Redis.from_url(session.redis, socket_connect_timeout=2, socket_timeout=2) as redis:
@@ -291,25 +294,67 @@ def start_service(stack: ExitStack, session: TestSession, name: str, env: dict[s
 
 
 def link_evidence(session: TestSession, orchestrator: str, evidence: str, *, engagement: str, finding: str) -> None:
-    receipt = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
-        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "EVIDENCE_FIXTURE",
-        "payload": {"synthetic": True},
-    }), headers={"Content-Type": "application/json", "Authorization": f"Bearer {session.audit_token}"})
     artifact = http(f"{evidence}/artifacts", method="PUT", data=ARTIFACT,
                     headers={"Content-Type": "application/octet-stream"})
     if artifact["sha256"] != sha256(ARTIFACT).hexdigest():
         raise RuntimeError("Synthetic artifact digest diverged")
+    capture_event_id = str(uuid4())
+    audit_headers = {
+        "Content-Type": "application/json", "Authorization": f"Bearer {session.audit_token}",
+    }
+    http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "PROXY_REQUEST_COMPLETED",
+        "payload": {"evidence_sha256": artifact["sha256"], "evidence_acknowledged": True},
+    }), headers=audit_headers | {"Idempotency-Key": capture_event_id})
+    receipt = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "FINDING_EVIDENCE_LINKED",
+        "payload": {
+            "engagement_id": engagement, "finding_id": finding, "evidence_sha256": artifact["sha256"],
+            "evidence_purpose": "FINDING_VALIDATION", "capture_event_id": capture_event_id,
+            "evidence_acknowledged": True,
+        },
+    }), headers=audit_headers)
     http(f"{evidence}/link", method="POST", data=canonical({"engagement_id": engagement,
          "finding_id": finding, "sha256": artifact["sha256"], "record_hash": receipt["record_hash"]}),
          headers={"Content-Type": "application/json"})
 
 
-def finalize_report_fixture(session: TestSession) -> str:
+def finalize_report_fixture(
+    session: TestSession, orchestrator: str, key: Ed25519PrivateKey,
+) -> str:
+    promotion = {
+        "event_id": str(uuid4()),
+        "engagement_id": session.report_id,
+        "finding_id": REPORT_FINDING_ID,
+        "expected_status": "HYPOTHESIS",
+        "new_status": "CONFIRMED",
+        "actor_id": OPERATOR,
+        "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "evidence_sha256": sha256(ARTIFACT).hexdigest(),
+    }
     password = secrets.token_hex(20)
     with psycopg.connect(session.postgres) as db:
-        # Model review of the seeded finding only after M7 accepted its ledger link.
-        db.execute("UPDATE findings SET status = 'CONFIRMED' WHERE engagement_id = %s AND id = %s",
-                   (session.report_id, REPORT_FINDING_ID))
+        receipt = db.execute(
+            """SELECT record_hash::text FROM finding_evidence_receipts
+               WHERE engagement_id=%s AND finding_id=%s AND sha256=%s""",
+            (session.report_id, REPORT_FINDING_ID, promotion["evidence_sha256"]),
+        ).fetchone()
+        if receipt is None:
+            raise RuntimeError("M7 did not persist the report finding evidence receipt")
+        promotion["evidence_record_hash"] = receipt[0]
+    signature = key.sign(canonical(promotion)).hex()
+    response = http(
+        f"{orchestrator}/engagements/{session.report_id}/finding-promotions",
+        method="POST",
+        data=canonical({
+            **promotion,
+            "promotion_signature": {"signer_id": OPERATOR, "signature": signature},
+        }),
+        headers={"Content-Type": "application/json"},
+    )
+    if response.get("next_status") != "CONFIRMED":
+        raise RuntimeError("Guarded finding promotion did not confirm the report fixture")
+    with psycopg.connect(session.postgres) as db:
         db.execute(sql.SQL("CREATE ROLE m10_report_reader LOGIN PASSWORD {}").format(sql.Literal(password)))
         db.execute("GRANT SELECT ON attack_chains, asset_nodes, asset_edges TO m10_report_reader")
     return make_conninfo(session.postgres, user="m10_report_reader", password=password)
@@ -331,6 +376,7 @@ def main() -> int:
         services = {**base, "PYTHONPATH": str(REPO / "packages/contracts-py"),
                     "DATABASE_URL": session.postgres, "REDIS_URL": session.redis,
                     "M4_AUDIT_TOKEN": session.audit_token,
+                    "OPERATOR_KILLSWITCH_TOKEN": session.stop_token,
                     "ORCHESTRATOR_OPERATOR_PUBLIC_KEYS": json.dumps({OPERATOR: session.public_key}),
                     "EVIDENCE_ROOT": str(work_dir / "evidence")}
         orchestrator = start_service(stack, session, "orchestrator", services)
@@ -342,7 +388,8 @@ def main() -> int:
             **base, "PYTHONPATH": services["PYTHONPATH"],
             "ORCHESTRATOR_OPERATOR_PUBLIC_KEYS": services["ORCHESTRATOR_OPERATOR_PUBLIC_KEYS"],
             "ORCHESTRATOR_URL": orchestrator, "GRAPH_URL": graph, "EVIDENCE_URL": evidence,
-            "REPORT_WORKSPACE_ROOT": str(work_dir / "reports"), "REPORT_DATABASE_URL": finalize_report_fixture(session),
+            "REPORT_WORKSPACE_ROOT": str(work_dir / "reports"),
+            "REPORT_DATABASE_URL": finalize_report_fixture(session, orchestrator, key),
             "XDG_CACHE_HOME": str(work_dir / "cache"),
         })
         if sys.argv[1:] == ["--pact"]:
@@ -367,6 +414,7 @@ def main() -> int:
         if wait_for(ready, "Vite proxy") != {"state": "INIT_SCOPING"}:
             raise RuntimeError("Configured proxy did not reach the disposable orchestrator")
         test_env = {**base, "M10_WEB_URL": web, "M10_OPERATOR": OPERATOR, "M10_SIGNER_PATH": str(session.signer_path),
+                    "M10_KILLSWITCH_TOKEN": session.stop_token,
                     "M10_LOCK_ID": session.lock_id, "M10_STOP_ID": session.stop_id,
                     "M10_REVIEW_ID": session.review_id, "M10_REPORT_ID": session.report_id,
                     "M10_SNAPSHOT_PATH": str(snapshot), "M10_PYTHON": sys.executable,

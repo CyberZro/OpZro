@@ -43,13 +43,15 @@ def test_signed_reset_replay_after_another_halt_has_no_writes(urls: tuple[str, s
     with psycopg.connect(database) as conn:
         conn.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
     app = create_app(database_url=database, redis_url=redis,
-                     trusted_public_keys={"reset-operator": key.public_key()})
+                     trusted_public_keys={"reset-operator": key.public_key()},
+                     operator_killswitch_token="test-operator-killswitch")
     with TestClient(app) as client, psycopg.connect(database, autocommit=True) as reader:
         path = f"/engagements/{engagement}"
-        assert client.post(f"{path}/killswitch").status_code == 200
+        stop_headers = {"Authorization": "Bearer test-operator-killswitch"}
+        assert client.post(f"{path}/killswitch", headers=stop_headers).status_code == 200
         event = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key)
         assert client.post(f"{path}/transition", json=event.model_dump(mode="json")).status_code == 200
-        assert client.post(f"{path}/killswitch").status_code == 200
+        assert client.post(f"{path}/killswitch", headers=stop_headers).status_code == 200
         before = read_ledger(reader, engagement, 0)
         assert len(before) == 3
         assert get_state(reader, engagement) == EngagementState.HALTED_KILLSWITCH

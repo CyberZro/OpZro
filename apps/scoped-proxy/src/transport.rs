@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::{
     Reply,
-    breaker::Breaker,
+    breaker::{Breaker, cancel_reservation},
     delivery::Outbox,
     deny,
     evidence_client::EvidenceClient,
@@ -92,6 +92,7 @@ impl Timing {
                 "state"
                     | "admission_lock"
                     | "evaluate"
+                    | "killswitch_epoch"
                     | "resolve"
                     | "origin_status"
                     | "body"
@@ -190,6 +191,7 @@ pub struct Transport {
     redis: redis::Client,
     evidence: Option<EvidenceClient>,
     outbox: Option<Outbox>,
+    rejection_outbox: Option<Outbox>,
     workspaces: Arc<HashMap<Uuid, Workspace>>,
     root: Option<PathBuf>,
     tls_sessions: Arc<tokio::sync::Semaphore>,
@@ -283,6 +285,11 @@ impl Transport {
             }
         }
         let outbox = Outbox::from_environment()?;
+        let rejection_outbox = if let Some(outbox) = &outbox {
+            Some(outbox.clone())
+        } else {
+            Outbox::from_environment_variable("SCOPED_PROXY_REJECTION_OUTBOX_DIR")?
+        };
         if let Some(outbox) = &outbox {
             outbox.start(
                 evidence.clone().ok_or("outbox requires evidence service")?,
@@ -292,6 +299,14 @@ impl Transport {
                     .map(|(id, workspace)| (*id, workspace.accounting.clone()))
                     .collect(),
             );
+        } else if let Some(outbox) = &rejection_outbox {
+            outbox.start(
+                evidence
+                    .clone()
+                    .ok_or("rejection outbox requires evidence service")?,
+                policy.clone(),
+                HashMap::new(),
+            );
         }
         Ok(Self {
             policy,
@@ -299,6 +314,7 @@ impl Transport {
             redis,
             evidence,
             outbox,
+            rejection_outbox,
             workspaces: Arc::new(workspaces),
             root,
             tls_sessions: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -340,8 +356,11 @@ impl Transport {
     pub fn provisioned(&self, id: Uuid) -> bool {
         self.workspaces.contains_key(&id) && self.evidence.is_some()
     }
-    pub fn evidence(&self) -> Option<&EvidenceClient> {
-        self.evidence.as_ref()
+    pub fn rejection_outbox(&self) -> Option<&Outbox> {
+        self.rejection_outbox.as_ref()
+    }
+    pub fn engagements(&self) -> Vec<Uuid> {
+        self.workspaces.keys().copied().collect()
     }
 
     /// State has already been checked by the listener; TLS inner requests use
@@ -518,6 +537,35 @@ impl Transport {
             }
         };
         Timing::record(&timing, "evaluate", phase_started);
+        let phase_started = Instant::now();
+        let epoch_check = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => Err(crate::policy_client::StateError::PreconditionFailed),
+            result = Timing::measure_work(
+                &timing,
+                self.policy.check_epoch(id, reservation.killswitch_epoch),
+            ) => result,
+        };
+        Timing::record(&timing, "killswitch_epoch", phase_started);
+        if let Err(error) = epoch_check {
+            // The reservation CAS and this cancellation share M3's exact
+            // receipt. No origin status is fabricated and the rate debit is
+            // retained. Cleanup cannot delay the emergency denial; M3 keeps
+            // the worker slot fail-closed until this exact CAS succeeds.
+            let redis = self.redis.clone();
+            tokio::spawn(async move {
+                let _ = cancel_reservation(&redis, id, reservation.id).await;
+            });
+            drop(admission_lock);
+            return match error {
+                crate::policy_client::StateError::PreconditionFailed => {
+                    stop_response(&self.breaker)
+                }
+                crate::policy_client::StateError::Unavailable => {
+                    deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE")
+                }
+            };
+        }
         drop(admission_lock);
         // Own all work from reservation onward. Dropping the client response
         // future cannot cancel evidence/accounting after an origin status.
@@ -526,7 +574,7 @@ impl Transport {
             transport
                 .execute(
                     id,
-                    reservation,
+                    reservation.id,
                     parts.method,
                     parts.headers,
                     body,
