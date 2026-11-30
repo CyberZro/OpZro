@@ -101,6 +101,41 @@ def signed_promotion(
     )})
 
 
+def test_receipt_pointing_to_an_unrelated_event_cannot_promote(
+    promotion_client: TestClient, service_urls: tuple[str, str], operator: Ed25519PrivateKey,
+) -> None:
+    database = service_urls[0]
+    owner, finding = seed_finding(database)
+    audit = promotion_client.post(
+        f"/engagements/{owner}/audit-events",
+        json={"actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
+              "event_type": "EVIDENCE_FIXTURE", "payload": {"synthetic": True}},
+        headers=AUDIT_HEADERS,
+    )
+    assert audit.status_code == 201
+    record = audit.json()
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            """INSERT INTO finding_evidence_receipts
+               (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (owner, finding, ARTIFACT_DIGEST, record["seq_id"], record["record_hash"]),
+        )
+    promotion = signed_promotion(operator, owner, finding, record["record_hash"])
+    result = promotion_client.post(
+        f"/engagements/{owner}/finding-promotions", json=promotion.model_dump(mode="json"),
+    )
+    assert result.status_code == 409
+    with psycopg.connect(database) as conn:
+        assert conn.execute(
+            "SELECT status, status_event_id FROM findings WHERE engagement_id=%s AND id=%s",
+            (owner, finding),
+        ).fetchone() == ("HYPOTHESIS", None)
+        assert conn.execute(
+            "SELECT count(*) FROM immutable_audit_log WHERE engagement_id=%s", (owner,),
+        ).fetchone() == (1,)
+
+
 def test_promotion_requires_receipt_and_atomically_records_human_review(
     promotion_client: TestClient, service_urls: tuple[str, str], operator: Ed25519PrivateKey,
 ) -> None:

@@ -69,8 +69,8 @@ def receipt(owner: str) -> dict[str, object]:
         "ledger_excerpt": [
             {
                 "seq_id": match.integer(index),
-                "prev_record_hash": match.regex("0" * 64, regex=DIGEST),
-                "record_hash": match.regex("c" * 64, regex=DIGEST),
+                "prev_record_hash": match.regex(f"{index-1:064x}", regex=DIGEST),
+                "record_hash": match.regex(f"{index:064x}", regex=DIGEST),
                 "event": {
                     "event_id": match.string(f"fixture-event-{index}"),
                     "engagement_id": owner,
