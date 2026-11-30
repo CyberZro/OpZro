@@ -21,7 +21,8 @@ test = ["pytest>=8", "hypothesis>=6", "mypy>=1.11"]
 # From the repository root, serve the policies with OPA v1:
 # opa run --server --addr=127.0.0.1:8181 --ignore '*_test.rego' packages/policy-bundles
 # In apps/policy-svc, install ../../packages/contracts-py and '.[test]', then
-# run uvicorn main:app with POLICY_MANIFEST_DIR, ORCHESTRATOR_URL, OPA_URL, REDIS_URL.
+# run uvicorn main:app with POLICY_MANIFEST_DIR, ORCHESTRATOR_URL, OPA_URL, REDIS_URL,
+# and the same M4_AUDIT_TOKEN configured on the scoped proxy.
 # POLICY_MANIFEST_DIR is a trusted read-only registry of active approved manifests:
 # name each file <lowercase SHA-256 of its exact bytes>.json. The registry owner
 # verifies signatures before provisioning and removes superseded or revoked manifests.

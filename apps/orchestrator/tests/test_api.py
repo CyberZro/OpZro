@@ -26,10 +26,24 @@ from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from main import create_app
-from ledger import GENESIS_HASH, hash_record
+from ledger import GENESIS_HASH, get_state, hash_record, read_ledger
+from transition_auth import TransitionCaller
 
 
 AUDIT_HEADERS = {"Authorization": "Bearer test-m4-service"}
+TRANSITION_TOKEN = "test-transition-service-token-0001"
+TRANSITION_HEADERS = {"Authorization": f"Bearer {TRANSITION_TOKEN}"}
+
+
+def transition_caller(
+    engagement_id: UUID, actor_id: str,
+    *transitions: tuple[EngagementState, EngagementState],
+    actor_type: ActorType = ActorType.SYSTEM,
+) -> TransitionCaller:
+    return TransitionCaller(
+        token=TRANSITION_TOKEN, actor_type=actor_type, actor_id=actor_id,
+        engagement_ids=frozenset({engagement_id}), transitions=frozenset(transitions),
+    )
 STOP_HEADERS = {"Authorization": "Bearer test-m4-killswitch"}
 OPERATOR_STOP_HEADERS = {"Authorization": "Bearer test-operator-killswitch"}
 
@@ -81,6 +95,20 @@ def ledger(client: TestClient, engagement_id: UUID, since: int = 0) -> list[Ledg
     return [LedgerRecord.model_validate(row) for row in response.json()]
 
 
+def test_existing_controlled_engagement_is_paused_without_changing_review_state(
+    client: TestClient, service_urls: tuple[str, str],
+) -> None:
+    owner, = engagements(service_urls[0], [EngagementState.CONTROLLED_VALIDATION])
+    path = f"/engagements/{owner}"
+    assert client.get(path + "/state").json() == {"state": "CONTROLLED_VALIDATION"}
+    for engagement_id in (owner, uuid4()):
+        paused = client.get(f"/engagements/{engagement_id}/validation-admission")
+        assert paused.status_code == 423
+        assert paused.json() == {"reason": "ACTIVE_VALIDATION_PAUSED"}
+        assert paused.headers["Cache-Control"] == "no-store"
+    assert ledger(client, owner) == []
+
+
 def test_unknown_engagement(client: TestClient) -> None:
     path = f"/engagements/{uuid4()}"
     assert client.get(f"{path}/state").status_code == 404
@@ -91,17 +119,23 @@ def test_unknown_engagement(client: TestClient) -> None:
 def test_state_ledger_and_exclusive_cursor(client: TestClient, service_urls: tuple[str, str]) -> None:
     first, other = engagements(service_urls[0], [EngagementState.INIT_SCOPING] * 2)
     state_path = f"/engagements/{first}/state"
-    assert client.get(state_path).json()["state"] == "INIT_SCOPING"
+    initial = client.get(state_path)
+    assert initial.json()["state"] == "INIT_SCOPING"
+    assert initial.headers["X-Killswitch-Epoch"] == "0"
     assert ledger(client, first) == []
     digest = stop_hash(client, first)
     stop_hash(client, other)
-    assert client.get(state_path).json()["state"] == "HALTED_KILLSWITCH"
+    halted = client.get(state_path)
+    assert halted.json()["state"] == "HALTED_KILLSWITCH"
     record, = ledger(client, first)
     assert isinstance(record.event, TransitionEvent)
     assert record.event.engagement_id == str(first)
     assert record.event.from_state == EngagementState.INIT_SCOPING
     assert record.event.to_state == EngagementState.HALTED_KILLSWITCH
     assert record.record_hash == digest
+    assert halted.headers["X-Killswitch-Epoch"] == str(record.seq_id)
+    with Redis.from_url(service_urls[1], decode_responses=True) as redis:
+        assert redis.get(f"redops:killswitch:v1:{first}") == f"{record.seq_id}:1"
     assert ledger(client, first, record.seq_id - 1) == [record]
     assert ledger(client, first, record.seq_id) == []
 
@@ -220,10 +254,18 @@ def test_stop_persists_during_notification_outage(
         )
     assert response.status_code == 200
     assert response.json()["notification_published"] is False
+        patch.setattr(Redis, "eval", unavailable)
+        response = client.post(path, content=b"malformed", headers={**STOP_HEADERS, "Content-Type": "application/json"})
+    assert response.status_code == 200
+    assert response.json()["notification_published"] is False
+    reconciled = client.get(f"/engagements/{engagement_id}/state")
+    record, = ledger(client, engagement_id)
+    assert reconciled.headers["X-Killswitch-Epoch"] == str(record.seq_id)
+    with Redis.from_url(service_urls[1], decode_responses=True) as redis:
+        assert redis.get(f"redops:killswitch:v1:{engagement_id}") == f"{record.seq_id}:1"
     retry = client.post(path, headers=STOP_HEADERS)
     assert retry.status_code == 200
     assert retry.json()["notification_published"] is True
-    record, = ledger(client, engagement_id)
     assert record.record_hash == response.json()["ledger_hash"] == retry.json()["ledger_hash"]
 
 
@@ -302,7 +344,7 @@ def test_illegal_transition_is_denied_without_writes(
 
 
 def test_transition_to_stop_ignores_stale_source_and_retries_once(
-    client: TestClient, service_urls: tuple[str, str],
+    service_urls: tuple[str, str],
 ) -> None:
     engagement_id, = engagements(service_urls[0], [EngagementState.INIT_SCOPING])
     path = f"/engagements/{engagement_id}/transition"
@@ -324,12 +366,87 @@ def test_transition_to_stop_ignores_stale_source_and_retries_once(
     assert stop.event.from_state == EngagementState.INIT_SCOPING
     assert stop.event.to_state == EngagementState.HALTED_KILLSWITCH
     assert stop.record_hash == response.json()["ledger_hash"]
+    caller = transition_caller(
+        engagement_id, event.actor_id, (event.from_state, event.to_state),
+    )
+    app = create_app(
+        database_url=service_urls[0], redis_url=service_urls[1], transition_callers=(caller,),
+    )
+    with TestClient(app) as client:
+        unsigned_human = event.model_copy(update={
+            "actor_type": ActorType.HUMAN_OPERATOR, "actor_id": "forged-human",
+        })
+        denied = client.post(path, json=unsigned_human.model_dump(mode="json"))
+        assert denied.status_code == 403
+        assert denied.json()["reason"] == "HUMAN_SIGNATURE_REQUIRED"
+        assert ledger(client, engagement_id) == []
+        for _ in range(2):
+            response = client.post(path, json=event.model_dump(mode="json"), headers=TRANSITION_HEADERS)
+            assert response.status_code == 200
+            assert response.json()["notification_published"]
+        stop, = ledger(client, engagement_id)
+        assert isinstance(stop.event, TransitionEvent)
+        assert stop.event.actor_id == "orchestrator:killswitch"
+        assert stop.event.from_state == EngagementState.INIT_SCOPING
+        assert stop.event.to_state == EngagementState.HALTED_KILLSWITCH
+        assert stop.record_hash == response.json()["ledger_hash"]
 
 
 def test_transition_malformed_event_returns_reason(client: TestClient) -> None:
     response = client.post(f"/engagements/{uuid4()}/transition", json={})
     assert response.status_code == 422
     assert response.json()["reason"] == "INVALID_EVENT"
+
+
+def test_nonhuman_transition_authentication_binds_identity_scope_and_edge(
+    service_urls: tuple[str, str],
+) -> None:
+    engagement_id, other = engagements(
+        service_urls[0], [EngagementState.EVIDENCE_VERIFICATION] * 2,
+    )
+    event = TransitionEvent(
+        engagement_id=str(engagement_id), event_id=str(uuid4()), actor_id="review-service",
+        actor_type=ActorType.SYSTEM, from_state=EngagementState.EVIDENCE_VERIFICATION,
+        to_state=EngagementState.REMEDIATION_SYNTHESIS, occurred_at=datetime.now(timezone.utc),
+    )
+    caller = transition_caller(
+        engagement_id, event.actor_id, (event.from_state, event.to_state),
+    )
+    app = create_app(
+        database_url=service_urls[0], redis_url=service_urls[1], transition_callers=(caller,),
+    )
+    path = f"/engagements/{engagement_id}/transition"
+    body = event.model_dump(mode="json")
+    repeated = [("Authorization", TRANSITION_HEADERS["Authorization"])] * 2
+    with TestClient(app) as authenticated, psycopg.connect(
+        service_urls[0], autocommit=True,
+    ) as reader:
+        assert authenticated.post(path, json=body).status_code == 401
+        assert authenticated.post(path, json=body, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert authenticated.post(path, json=body, headers=repeated).status_code == 401
+        assert authenticated.post(
+            path, json={**body, "actor_id": "forged"}, headers=TRANSITION_HEADERS,
+        ).status_code == 403
+        assert authenticated.post(
+            path, json={**body, "actor_type": "AI_AGENT"}, headers=TRANSITION_HEADERS,
+        ).status_code == 403
+        assert authenticated.post(
+            f"/engagements/{other}/transition",
+            json={**body, "engagement_id": str(other)}, headers=TRANSITION_HEADERS,
+        ).status_code == 403
+        assert authenticated.post(
+            path, json={**body, "to_state": "ANALYTICAL_TRIAGE"}, headers=TRANSITION_HEADERS,
+        ).status_code == 403
+        assert get_state(reader, engagement_id) == EngagementState.EVIDENCE_VERIFICATION
+        assert read_ledger(reader, engagement_id, 0) == []
+
+        accepted = authenticated.post(path, json=body, headers=TRANSITION_HEADERS)
+        assert accepted.status_code == 200, accepted.text
+        record, = read_ledger(reader, engagement_id, 0)
+        assert record.event == event
+        assert isinstance(record.event, TransitionEvent)
+        assert record.event.actor_type == caller.actor_type
+        assert record.event.actor_id == caller.actor_id
 
 
 def audit_body(**payload: object) -> dict[str, object]:
@@ -400,7 +517,7 @@ def test_audit_rejects_bad_credentials_identity_and_wire(client: TestClient, ser
     assert ledger(client, eid) == []
 
 
-def test_interleaved_audit_and_transition_appends(client: TestClient, service_urls: tuple[str, str]) -> None:
+def test_interleaved_audit_and_transition_appends(service_urls: tuple[str, str]) -> None:
     eid, = engagements(service_urls[0], [EngagementState.EVIDENCE_VERIFICATION])
     path = f"/engagements/{eid}/audit-events"
     body = audit_body(reason="SCOPE_DENIED")
@@ -410,29 +527,38 @@ def test_interleaved_audit_and_transition_appends(client: TestClient, service_ur
         from_state=EngagementState.EVIDENCE_VERIFICATION, to_state=EngagementState.REMEDIATION_SYNTHESIS,
         occurred_at=datetime.now(timezone.utc),
     )
-    workers = 8
-    barrier = Barrier(workers, timeout=10)
+    caller = transition_caller(eid, event.actor_id, (event.from_state, event.to_state))
+    app = create_app(
+        database_url=service_urls[0], redis_url=service_urls[1], m4_audit_token="test-m4-service",
+        m4_killswitch_token="test-m4-killswitch", transition_callers=(caller,),
+    )
+    with TestClient(app) as client:
+        workers = 8
+        barrier = Barrier(workers, timeout=10)
 
-    def append(worker: int) -> int:
-        barrier.wait()
-        if worker == 0:
-            result = client.post(f"/engagements/{eid}/transition", json=event.model_dump(mode="json"))
-        else:
-            result = client.post(path, json=body, headers=headers)
-        return int(result.status_code)
+        def append(worker: int) -> int:
+            barrier.wait()
+            if worker == 0:
+                result = client.post(
+                    f"/engagements/{eid}/transition", json=event.model_dump(mode="json"),
+                    headers=TRANSITION_HEADERS,
+                )
+            else:
+                result = client.post(path, json=body, headers=headers)
+            return int(result.status_code)
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        codes = list(executor.map(append, range(workers)))
-    assert codes[0] == 200
-    assert sorted(codes[1:]) == [200] * (workers - 2) + [201]
-    assert client.get(f"/engagements/{eid}/state").json() == {"state": "REMEDIATION_SYNTHESIS"}
-    stopped = stop_hash(client, eid)
-    assert client.post(path, json=body, headers=AUDIT_HEADERS).status_code == 201
-    assert stop_hash(client, eid) == stopped
-    records = ledger(client, eid)
-    assert len(records) == 4
-    previous = GENESIS_HASH
-    for entry in records:
-        assert entry.prev_record_hash == previous
-        assert hash_record(previous, entry.event) == entry.record_hash
-        previous = entry.record_hash
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            codes = list(executor.map(append, range(workers)))
+        assert codes[0] == 200
+        assert sorted(codes[1:]) == [200] * (workers - 2) + [201]
+        assert client.get(f"/engagements/{eid}/state").json() == {"state": "REMEDIATION_SYNTHESIS"}
+        stopped = stop_hash(client, eid)
+        assert client.post(path, json=body, headers=AUDIT_HEADERS).status_code == 201
+        assert stop_hash(client, eid) == stopped
+        records = ledger(client, eid)
+        assert len(records) == 4
+        previous = GENESIS_HASH
+        for entry in records:
+            assert entry.prev_record_hash == previous
+            assert hash_record(previous, entry.event) == entry.record_hash
+            previous = entry.record_hash

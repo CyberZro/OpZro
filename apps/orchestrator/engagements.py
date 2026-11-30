@@ -51,7 +51,8 @@ def _save_draft(resources: Services, manifest: RoeManifest, existing_id: UUID | 
                 # PostgreSQL rechecks the predicate after acquiring the row lock,
                 # including when a transition or stop was ahead of this update.
                 updated = conn.execute(
-                    """UPDATE engagements SET roe_manifest = %s::jsonb, roe_signature_hash = NULL
+                    """UPDATE engagements SET roe_manifest = %s::jsonb, roe_signature_hash = NULL,
+                           active_roe_manifest_hash = NULL
                        WHERE id = %s AND current_state = 'INIT_SCOPING'""",
                     (document, owner),
                 )
@@ -101,6 +102,7 @@ def list_findings(id: UUID, resources: Resources) -> list[Finding]:
 @router.get("/{id}/plans")
 def list_plans(id: UUID, resources: Resources) -> list[ValidationPlan]:
     return _list_rows(resources, id, """
-        SELECT id, engagement_id::text, blast_radius, approver_sig::jsonb, second_approver_sig::jsonb
+        SELECT id, engagement_id::text, blast_radius, approved_action,
+               approver_sig::jsonb, second_approver_sig::jsonb
         FROM validation_plans WHERE engagement_id = %s ORDER BY id COLLATE "C"
     """, ValidationPlan)

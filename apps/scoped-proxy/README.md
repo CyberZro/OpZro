@@ -9,6 +9,29 @@ not reuse the audit token. `SCOPED_PROXY_LISTEN` defaults to
 is acknowledged. Each plaintext request and CONNECT supplies exactly one
 `X-Security-Assessment-ID`. Decrypted requests inherit the CONNECT engagement;
 conflicting or duplicate inner IDs are rejected.
+`M4_KILLSWITCH_TOKEN`, `SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
+`SCOPED_PROXY_LISTEN` defaults to `127.0.0.1:8080`. Admission stays closed until
+the Redis killswitch subscription is acknowledged. Each plaintext request and
+CONNECT supplies exactly one `X-Security-Assessment-ID` and one short-lived
+`Proxy-Authorization` capability. Decrypted requests inherit the authenticated
+CONNECT engagement; conflicting or duplicate inner IDs are rejected.
+
+`SCOPED_PROXY_CLIENT_PUBLIC_KEYS` is an operator-provisioned JSON array. Each
+entry contains one canonical `engagement_id` and its workload's 32-byte Ed25519
+`ed25519_public_key` as 64 lowercase hexadecimal characters. Duplicate IDs,
+unknown fields, non-canonical IDs, malformed keys, and an empty map fail startup.
+Private keys remain with the authorized workload.
+
+The proxy authentication value is
+`RedOps-Ed25519 <expires_unix>.<signature_hex>`. The signature covers the exact
+UTF-8 bytes `redops-scoped-proxy-capability-v1\n<canonical engagement UUID>\n<expires_unix>`.
+Expiration must be a canonical decimal Unix timestamp no more than five minutes
+in the future. Missing, duplicate, expired, malformed, engagement-mismatched, or
+invalid signatures receive `407 PROXY_AUTHENTICATION_REQUIRED` before any M2,
+M3, M7, workspace CA, or origin operation. Proxy credentials are removed before
+origin forwarding and evidence capture; the canonical assessment header remains
+in both as required by the attribution invariant.
+The dedicated M4 emergency-stop credential must be distinct from its audit credential.
 
 Provision a directory named with the canonical engagement UUID under
 `SCOPED_PROXY_WORKSPACE_DIR`:
@@ -29,7 +52,29 @@ The registry owner verifies RoE authorization before provisioning, following
 M3's existing registry contract. Provision M3 accounting once through
 `AccountStore.initialize`. The proxy loads manifests and origin roots at startup;
 restart it after changing those files. M3 still checks its current registry and
-engagement state on every admission. A missing or invalid workspace fails closed.
+authenticated M2 authority on every admission. M4 independently compares the
+workspace digest with that authority before requesting M3 policy. A missing,
+invalid, stale, or mismatched workspace fails closed.
+
+Active validation remains paused. A matching digest does not authorize
+`CONTROLLED_VALIDATION`: M4 rejects that state at the listener and repeats the
+authenticated digest-bearing authority check immediately before M3 evaluation,
+so no policy reservation or origin connection can be created through a stale
+listener decision. Post-lock non-active state checks remain available for
+evidence, remediation, reporting, and teardown workflows.
+engagement state on every admission. M4 authenticates each admission and
+settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
+never sent as an unauthenticated policy request. A missing or invalid workspace
+fails closed.
+
+For active validation, M4 resolves M2's current hash-bound plan after the request
+body is bounded. It canonicalizes the actual scheme, normalized authority with
+explicit port, method, raw path and query, sorted end-to-end caller headers, and
+body SHA-256. M3 receives those fields plus the plan ID and row hash and denies
+any difference from the human-approved action before reservation. Transport-only
+headers are excluded because M4 removes or deterministically regenerates them.
+Immediately before origin work, M4 requires M2 to return the same plan identity
+and the reservation's killswitch epoch, closing state-cycle races.
 
 Plain HTTP uses absolute-form request targets. CONNECT requires an explicit
 host and port; decrypted requests stay bound to that authority and engagement.
@@ -53,8 +98,13 @@ their receipt for operator reconciliation; a proxy-generated error does not
 count as an origin completion. The reservation remains held through bounded
 response capture and durable evidence processing. Client disconnects do not
 cancel finalization.
-Killswitch notifications cancel origin work and upgraded TLS sessions. A local
-stop latch requires restarting the proxy after an authorized manual M2 reset.
+Killswitch notifications cancel origin work and upgraded TLS sessions. At
+startup the subscriber reconciles every provisioned engagement against M2's
+durable halt/reset ledger epoch before admission opens. After M3 reserves, M4
+rechecks that exact epoch with M2 before origin work; a mismatch or unavailable
+authority cancels the worker reservation without fabricating an origin status.
+A local stop latch requires restarting the proxy after an authorized manual M2
+reset.
 
 Within one proxy process, a shared per-engagement mutex serializes policy
 evaluation and Redis completion as separate metadata operations. This avoids
@@ -74,6 +124,16 @@ the artifact or audit row. It does not wait for remote evidence persistence.
 M7 delivery and M2's authenticated, idempotent asynchronous audit acceptance run
 in the background, with stable event IDs and artifact digests across retries.
 Promotion still waits for actual evidence and ledger linkage.
+
+Opaque CONNECT rejections always require this durable mode. Pre-200 denials are
+fsynced before the 403 response, and post-200 classification reserves capacity
+before acknowledgement and fsyncs the diagnostic, reason, bounded prefix,
+artifact, and digest before closing. M7 and M2 acknowledgements are retained
+independently so either outage replays only its unfinished delivery. Without a
+healthy outbox, CONNECT fails closed with `OUTBOX_UNAVAILABLE`. When ordinary
+requests use synchronous compatibility mode, configure the same implementation
+for CONNECT with `SCOPED_PROXY_REJECTION_OUTBOX_DIR`; the primary
+`SCOPED_PROXY_OUTBOX_DIR` is reused when present.
 
 Startup validates existing records and replays delivery without repeating any
 target request. An unfinished intent becomes incomplete evidence; its reservation
@@ -100,10 +160,11 @@ exchange record or waiting for unrelated outbox I/O. A newly observed 5xx
 immediately blocks later evaluations until that exact M3 commit is confirmed.
 The accounting gate is released after M3 responds; local evidence delivery and
 cleanup do not hold the admission gate.
-Evaluations that already started under the fair accounting gate may finish with
-their existing reservation; this preserves the original in-flight ordering and
-worker cap. The local consecutive breaker remains prompt and independent of
-delivery retries. This is not a new cross-replica ordering guarantee.
+Evaluations that already started under the fair accounting gate may finish M3
+policy work, but their reservation epoch must still match durable M2 authority
+before target egress. Changed epochs are cancelled while retaining their rate
+debit. The local consecutive breaker remains prompt and independent of delivery
+retries.
 
 New finalized records retain `settled: false` on disk. If a process stops after
 M3 commits but before local deletion, restart conservatively blocks the recovered
@@ -122,8 +183,9 @@ handoffs rather than relying on volatile delivery bookkeeping.
 
 Enable `ORCHESTRATOR_AUDIT_OUTBOX` in M2 and the same trusted M4 observer credential
 in M3. Both delivery queues must use persistent storage; M2's participating
-processes share one outbox domain. Legacy synchronous mode remains available
-when the M4 outbox variable is unset.
+processes share one outbox domain. Legacy synchronous mode for ordinary proxy
+requests remains available when the M4 outbox variable is unset; CONNECT does
+not enter that compatibility path and still requires its rejection outbox.
 
 ## Verification
 

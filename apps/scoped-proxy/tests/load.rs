@@ -11,7 +11,7 @@
 //! crypto). It includes local durable-spool fsync waits; CONNECT CA/leaf setup
 //! and TLS accept processing are charged to the first decrypted request. It is
 //! a server-exclusive phase measurement, not an operating-system CPU metric.
-//! Set M4_LOAD_PROXY_ADDR, M4_LOAD_ENGAGEMENT_ID, M4_LOAD_CA_PEM,
+//! Set M4_LOAD_PROXY_ADDR, M4_LOAD_ENGAGEMENT_ID, M4_LOAD_CAPABILITY, M4_LOAD_CA_PEM,
 //! M4_LOAD_ORIGIN_CERT_PEM, M4_LOAD_ORIGIN_KEY_PEM, SCOPED_PROXY_TIMING_PATH,
 //! and a new M4_LOAD_PROOF_PATH for post-measurement exact evidence verification.
 //! Run `cargo test --release --test load -- --ignored --nocapture`.
@@ -77,6 +77,7 @@ where
             && req.uri().path().starts_with("/m4-load/")
             && attribution.next().map(|v| v.as_bytes()) == Some(id.as_bytes())
             && attribution.next().is_none()
+            && !req.headers().contains_key("proxy-authorization")
         {
             let tag = key.hash_one(req.uri().path()).to_be_bytes();
             *response.body_mut() = Full::new(Bytes::copy_from_slice(&tag));
@@ -138,6 +139,13 @@ impl Benchmark {
         headers.insert(
             "x-security-assessment-id",
             HeaderValue::from_str(&engagement)?,
+        );
+        headers.insert(
+            "proxy-authorization",
+            HeaderValue::from_str(&format!(
+                "RedOps-Ed25519 {}",
+                env::var("M4_LOAD_CAPABILITY")?
+            ))?,
         );
         let client = Client::builder()
             .no_proxy()

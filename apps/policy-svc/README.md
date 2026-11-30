@@ -1,7 +1,11 @@
 # Policy admission and settlement
 
 Admission still reads and SHA-256 verifies the active manifest file on every
-request, then checks fresh Redis state/time and M2 state. Admission obtains
+request, then checks fresh Redis state/time and M2 authority. The authenticated
+authority response is compared with the request's manifest digest, but active
+validation remains paused: even an exact `CONTROLLED_VALIDATION` and digest
+match returns `TRANSITION_UNAVAILABLE` before a reservation. Missing or
+mismatched bindings return `STATE_DENIED`. Admission obtains
 the bucket, receipt count and Redis `TIME` in one atomic Lua snapshot, saving
 one Redis round trip compared with separate snapshot and clock commands.
 Bucket arithmetic stays in Python, and each CAS retry takes a new snapshot.
@@ -12,9 +16,20 @@ after a cache hit. The bounded
 manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
-snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
+snapshot and clock, then starts a new M2 authority GET while evaluating OPA. Both
 results must allow before the reservation CAS. State denial or failure takes
 precedence over the policy result, as before. An OPA query may therefore run
+snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
+results must allow before the reservation CAS. M2's response carries the exact
+hash-bound active plan and latest durable halt/reset ledger epoch. M3 recomputes
+the canonical request digest from M4's scheme, explicit authority and port,
+method, raw path and query, ordered end-to-end headers, and body digest, then
+compares every field with the approved action. The same Redis Lua operation
+that writes the reservation compares the mirrored active epoch, rejects the
+action expiry, and atomically increments the plan nonce's bounded execution
+count. A changed or halted epoch, mismatch, expired plan, or exhausted count
+therefore consumes no token or worker. State denial or failure takes precedence
+over the policy result, as before. An OPA query may therefore run
 during an eventual M2 denial;
 it accesses only the configured policy service and cannot authorize egress.
 Backwards accounting time and invalid accounting retain their earlier priority.
@@ -35,11 +50,13 @@ The app bounds state-check execution to eight workers and eight submitted jobs.
 Every return or error drains its own state-check future; no operation is left
 running after that request finishes. Authority task failures deny admission,
 and lifespan shutdown drains the executor before closing its HTTP clients.
-This overlaps independent I/O; it does not make M2 state and Redis reservation
-one distributed transaction or strengthen their existing in-flight ordering.
+This overlaps independent I/O. The epoch CAS closes changes already mirrored to
+Redis; M4 separately compares the reservation epoch and plan identity with M2's
+durable state after reservation, covering both delayed stop publication and a
+new controlled-validation cycle before any origin work begins.
 
 The decision cache contains **only `SCOPE_DENIED`**, keyed by the exact manifest
-hash, method, host, IP, path and timestamp. It holds at most 2,048 entries for one
+hash, approved plan identity, request digest, method, host, IP, path and timestamp. It holds at most 2,048 entries for one
 second, under a process-local mutex. A changed manifest hash has a different key;
 file revocation or hash mismatch removes that manifest's entries. Cache hits
 still read Redis accounting, Redis time, M2 state, and the service clock. Denials
@@ -56,12 +73,18 @@ Exact request timestamps reduce denial-cache hits for newly generated traffic;
 the optimization primarily saves manifest parsing and repeated denied requests.
 It does not claim to remove the OPA round trip for allowed traffic.
 
-## Trusted settlement batching
+## Trusted M4 admission and settlement
 
-`POST /settlements` requires `Authorization: Bearer <M4_AUDIT_TOKEN>`. An absent
-server token disables the route with 503. The frozen, strict local Pydantic
-protocol rejects extra fields, duplicate receipt IDs, invalid UUIDs, non-integer
-statuses, and statuses outside 200–599. A batch has 1–256 completions:
+`POST /evaluate` and `POST /settlements` require
+`Authorization: Bearer <M4_AUDIT_TOKEN>`. Authentication runs before request
+wire validation or any manifest, M2, OPA, or Redis access. Missing, incorrect,
+or duplicate credentials cannot create reservations; an absent server token
+disables both routes with 503. The same credential identifies the governed M4
+proxy for the complete reservation lifecycle.
+
+The frozen, strict local settlement protocol rejects extra fields, duplicate
+receipt IDs, invalid UUIDs, non-integer statuses, and statuses outside 200–599.
+A batch has 1–256 completions:
 
 ```json
 {"engagement_id":"engagement-id","completions":[{"reservation_id":"00000000-0000-0000-0000-000000000001","status_code":503}]}
@@ -86,9 +109,12 @@ Matching retries return `committed` from the retained fingerprint, so an HTTP
 acknowledgement lost after Redis commit does not cause a second release or
 increment. Fingerprints live in `redops:policy:v1:<canonical-engagement>:settled`
 without expiry, separately from the outstanding-receipt hash. Both keys must be
-backed up, restored and archived together; durable Redis configuration remains
-an operational prerequisite. The legacy `complete` interface retains its
-existing duplicate-false behavior.
+backed up, restored and archived together. Exact-action execution counters live
+without expiry at `redops:approval:v1:<canonical-engagement>:<plan-nonce>` and
+belong to the same backup/restore set; losing or resetting those counters is not
+a supported recovery operation. Durable Redis configuration remains an
+operational prerequisite. The legacy `complete` interface retains its existing
+duplicate-false behavior.
 
 On observing a final 5xx, M4 immediately raises its admission barrier and
 records the local consecutive breaker once. It durably captures the final
