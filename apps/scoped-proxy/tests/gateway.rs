@@ -69,6 +69,7 @@ impl Gateway {
                     (OTHER_ID, OTHER_CLIENT_SEED),
                 ]),
             )
+            .env("M4_KILLSWITCH_TOKEN", "test-only-gateway-stop-token")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_OUTBOX_DIR")
             .stdout(Stdio::piped())

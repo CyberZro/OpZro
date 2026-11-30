@@ -2,7 +2,7 @@
 
 Run the proxy on the trusted service network. Its operator-provisioned inputs are
 `ORCHESTRATOR_URL`, `POLICY_URL`, `EVIDENCE_URL`, `REDIS_URL`, `M4_AUDIT_TOKEN`,
-`SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
+`M4_KILLSWITCH_TOKEN`, `SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
 `SCOPED_PROXY_LISTEN` defaults to `127.0.0.1:8080`. Admission stays closed until
 the Redis killswitch subscription is acknowledged. Each plaintext request and
 CONNECT supplies exactly one `X-Security-Assessment-ID` and one short-lived
@@ -24,6 +24,7 @@ invalid signatures receive `407 PROXY_AUTHENTICATION_REQUIRED` before any M2,
 M3, M7, workspace CA, or origin operation. Proxy credentials are removed before
 origin forwarding and evidence capture; the canonical assessment header remains
 in both as required by the attribution invariant.
+The dedicated M4 emergency-stop credential must be distinct from its audit credential.
 
 Provision a directory named with the canonical engagement UUID under
 `SCOPED_PROXY_WORKSPACE_DIR`:
@@ -44,7 +45,10 @@ The registry owner verifies RoE authorization before provisioning, following
 M3's existing registry contract. Provision M3 accounting once through
 `AccountStore.initialize`. The proxy loads manifests and origin roots at startup;
 restart it after changing those files. M3 still checks its current registry and
-engagement state on every admission. A missing or invalid workspace fails closed.
+engagement state on every admission. M4 authenticates each admission and
+settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
+never sent as an unauthenticated policy request. A missing or invalid workspace
+fails closed.
 
 Plain HTTP uses absolute-form request targets. CONNECT requires an explicit
 host and port; decrypted requests stay bound to that authority and engagement.

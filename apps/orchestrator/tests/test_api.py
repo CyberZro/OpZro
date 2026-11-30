@@ -44,6 +44,8 @@ def transition_caller(
         token=TRANSITION_TOKEN, actor_type=actor_type, actor_id=actor_id,
         engagement_ids=frozenset({engagement_id}), transitions=frozenset(transitions),
     )
+STOP_HEADERS = {"Authorization": "Bearer test-m4-killswitch"}
+OPERATOR_STOP_HEADERS = {"Authorization": "Bearer test-operator-killswitch"}
 
 
 @pytest.fixture(scope="module")
@@ -58,7 +60,11 @@ def service_urls() -> tuple[str, str]:
 @pytest.fixture(scope="module")
 def client(service_urls: tuple[str, str]) -> Iterator[TestClient]:
     database, redis = service_urls
-    with TestClient(create_app(database_url=database, redis_url=redis, m4_audit_token="test-m4-service")) as http:
+    with TestClient(create_app(
+        database_url=database, redis_url=redis, m4_audit_token="test-m4-service",
+        m4_killswitch_token="test-m4-killswitch",
+        operator_killswitch_token="test-operator-killswitch",
+    )) as http:
         yield http
 
 
@@ -73,7 +79,7 @@ def engagements(database: str, states: Sequence[EngagementState]) -> list[UUID]:
 
 
 def stop_hash(client: TestClient, engagement_id: UUID) -> str:
-    response = client.post(f"/engagements/{engagement_id}/killswitch")
+    response = client.post(f"/engagements/{engagement_id}/killswitch", headers=STOP_HEADERS)
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "halted"
@@ -93,7 +99,7 @@ def test_unknown_engagement(client: TestClient) -> None:
     path = f"/engagements/{uuid4()}"
     assert client.get(f"{path}/state").status_code == 404
     assert client.get(f"{path}/ledger").status_code == 404
-    assert client.post(f"{path}/killswitch").status_code == 404
+    assert client.post(f"{path}/killswitch", headers=STOP_HEADERS).status_code == 404
 
 
 def test_state_ledger_and_exclusive_cursor(client: TestClient, service_urls: tuple[str, str]) -> None:
@@ -180,7 +186,10 @@ def test_stop_latency(service_urls: tuple[str, str], tmp_path: Path) -> None:
     measured_p99s = []
     socket = str(tmp_path / "http.sock")
     command = [sys.executable, "-m", "uvicorn", "main:app", "--uds", socket, "--no-access-log"]
-    environment = {**os.environ, "DATABASE_URL": database, "REDIS_URL": redis}
+    environment = {
+        **os.environ, "DATABASE_URL": database, "REDIS_URL": redis,
+        "M4_KILLSWITCH_TOKEN": "test-m4-killswitch",
+    }
     with Popen(command, cwd=Path(__file__).resolve().parents[1], env=environment) as server:
         try:
             with httpx.Client(transport=httpx.HTTPTransport(uds=socket), base_url="http://local") as http:
@@ -191,7 +200,9 @@ def test_stop_latency(service_urls: tuple[str, str], tmp_path: Path) -> None:
 
                 def timed_stop(engagement_id: UUID) -> float:
                     start = perf_counter()
-                    response = http.post(f"/engagements/{engagement_id}/killswitch")
+                    response = http.post(
+                        f"/engagements/{engagement_id}/killswitch", headers=STOP_HEADERS,
+                    )
                     assert response.status_code == 200, response.text
                     assert response.json()["notification_published"]
                     return (perf_counter() - start) * 1000
@@ -224,7 +235,7 @@ def test_stop_persists_during_notification_outage(
 
     with monkeypatch.context() as patch:
         patch.setattr(Redis, "eval", unavailable)
-        response = client.post(path, content=b"malformed", headers={"Content-Type": "application/json"})
+        response = client.post(path, content=b"malformed", headers={**STOP_HEADERS, "Content-Type": "application/json"})
     assert response.status_code == 200
     assert response.json()["notification_published"] is False
     reconciled = client.get(f"/engagements/{engagement_id}/state")
@@ -232,10 +243,40 @@ def test_stop_persists_during_notification_outage(
     assert reconciled.headers["X-Killswitch-Epoch"] == str(record.seq_id)
     with Redis.from_url(service_urls[1], decode_responses=True) as redis:
         assert redis.get(f"redops:killswitch:v1:{engagement_id}") == f"{record.seq_id}:1"
-    retry = client.post(path)
+    retry = client.post(path, headers=STOP_HEADERS)
     assert retry.status_code == 200
     assert retry.json()["notification_published"] is True
     assert record.record_hash == response.json()["ledger_hash"] == retry.json()["ledger_hash"]
+
+
+def test_stop_authentication_rejects_without_writes(
+    client: TestClient, service_urls: tuple[str, str],
+) -> None:
+    engagement_id, = engagements(service_urls[0], [EngagementState.INIT_SCOPING])
+    path = f"/engagements/{engagement_id}"
+    before = (client.get(f"{path}/state").json(), client.get(f"{path}/ledger").json())
+    attempts: list[dict[str, str] | list[tuple[str, str]] | None] = [
+        None,
+        AUDIT_HEADERS,
+        {"Authorization": "Bearer wrong"},
+        [("Authorization", STOP_HEADERS["Authorization"])] * 2,
+    ]
+    for headers in attempts:
+        response = client.post(f"{path}/killswitch", headers=headers)
+        assert response.status_code == 401
+        assert (client.get(f"{path}/state").json(), client.get(f"{path}/ledger").json()) == before
+
+    with TestClient(create_app(
+        database_url=service_urls[0], redis_url=service_urls[1],
+        m4_killswitch_token="", operator_killswitch_token="",
+    )) as unconfigured:
+        assert unconfigured.post(f"{path}/killswitch", headers=STOP_HEADERS).status_code == 401
+        assert (unconfigured.get(f"{path}/state").json(), unconfigured.get(f"{path}/ledger").json()) == before
+
+    authorized = client.post(f"{path}/killswitch", headers=OPERATOR_STOP_HEADERS)
+    assert authorized.status_code == 200
+    assert client.get(f"{path}/state").json() == {"state": "HALTED_KILLSWITCH"}
+    assert len(client.get(f"{path}/ledger").json()) == 1
 
 
 @settings(deadline=None)
@@ -424,6 +465,8 @@ def test_audit_rejects_bad_credentials_identity_and_wire(client: TestClient, ser
     body = audit_body(reason="POLICY_DENIED")
     assert client.post(path, json=body).status_code == 401
     assert client.post(path, json=body, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.post(path, json=body, headers=STOP_HEADERS).status_code == 401
+    assert client.post(path, json=body, headers=OPERATOR_STOP_HEADERS).status_code == 401
     repeated_auth = [("Authorization", AUDIT_HEADERS["Authorization"])] * 2
     assert client.post(path, json=body, headers=repeated_auth).status_code == 401
     with TestClient(create_app(database_url=service_urls[0], redis_url=service_urls[1], m4_audit_token="")) as unconfigured:
@@ -454,7 +497,7 @@ def test_interleaved_audit_and_transition_appends(service_urls: tuple[str, str])
     caller = transition_caller(eid, event.actor_id, (event.from_state, event.to_state))
     app = create_app(
         database_url=service_urls[0], redis_url=service_urls[1], m4_audit_token="test-m4-service",
-        transition_callers=(caller,),
+        m4_killswitch_token="test-m4-killswitch", transition_callers=(caller,),
     )
     with TestClient(app) as client:
         workers = 8

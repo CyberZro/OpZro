@@ -73,24 +73,25 @@ class LinkIndex:
     ) -> UUID:
         if not re.fullmatch(r"[0-9a-f]{64}", record_hash) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise MissingEvidence("Invalid evidence reference")
+        if not self._store.verified(sha256):
+            raise MissingEvidence("Invalid evidence artifact")
         with psycopg.connect(self._database_url) as conn:
-            conn.read_only = True
-            matches = {
-                owner for owner, bound_finding, digest, selected_hash in self._ledger_associations(
-                    conn, [record_hash], engagement_id,
-                )
-                if bound_finding == finding_id and digest == sha256 and selected_hash == record_hash
-            }
-        if len(matches) != 1 or not self._store.verified(sha256):
-            raise MissingEvidence("Finding, ledger record and artifact do not form a valid link")
-        owner = matches.pop()
-        with closing(self._open_index()) as db, db:
-            db.execute(
-                """INSERT INTO evidence_links (engagement_id, finding_id, sha256, record_hash)
-                   VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (str(owner), finding_id, sha256, record_hash),
+            row = conn.execute(
+                """SELECT engagement_id, ledger_seq_id FROM verified_finding_evidence
+                   WHERE record_hash = %s AND finding_id = %s AND sha256 = %s
+                     AND (%s::uuid IS NULL OR engagement_id = %s)""",
+                (record_hash, finding_id, sha256, engagement_id, engagement_id),
+            ).fetchone()
+            if row is None:
+                raise MissingEvidence("Finding, ledger record and artifact do not form a valid link")
+            owner, seq_id = row
+            conn.execute(
+                """INSERT INTO finding_evidence_receipts
+                   (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
+                   VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                (owner, finding_id, sha256, seq_id, record_hash),
             )
-        return owner
+        return UUID(str(owner))
 
     @staticmethod
     def _ledger_associations(
@@ -101,49 +102,11 @@ class LinkIndex:
         if not record_hashes:
             return set()
         rows = conn.execute(
-            """SELECT l.engagement_id,
-                      l.payload->'payload'->>'finding_id',
-                      l.payload->'payload'->>'evidence_sha256',
-                      l.record_hash
-               FROM immutable_audit_log l
-               JOIN findings f
-                 ON f.engagement_id = l.engagement_id
-                AND f.id = l.payload->'payload'->>'finding_id'
-               WHERE l.record_hash = ANY(%s::char(64)[])
-                 AND (%s::uuid IS NULL OR l.engagement_id = %s)
-                 AND l.payload->>'actor_kind' = 'SYSTEM'
-                 AND l.payload->>'actor_id' = 'scoped-proxy'
-                 AND l.payload->>'event_type' = %s
-                 AND l.payload->'payload'->>'engagement_id' = l.engagement_id::text
-                 AND l.payload->'payload'->>'evidence_purpose' = %s
-                 AND l.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
-                 AND (
-                     SELECT count(*) FROM immutable_audit_log duplicate
-                     WHERE duplicate.record_hash = l.record_hash
-                 ) = 1
-                 AND (
-                     SELECT count(*) FROM immutable_audit_log capture_id
-                     WHERE capture_id.engagement_id = l.engagement_id
-                       AND capture_id.payload->>'event_id' =
-                           l.payload->'payload'->>'capture_event_id'
-                 ) = 1
-                 AND EXISTS (
-                     SELECT 1 FROM immutable_audit_log capture
-                     WHERE capture.engagement_id = l.engagement_id
-                       AND capture.payload->>'event_id' =
-                           l.payload->'payload'->>'capture_event_id'
-                       AND capture.seq_id < l.seq_id
-                       AND capture.payload->>'actor_kind' = 'SYSTEM'
-                       AND capture.payload->>'actor_id' = 'scoped-proxy'
-                       AND capture.payload->>'event_type' = ANY(%s::text[])
-                       AND capture.payload->'payload'->>'evidence_sha256' =
-                           l.payload->'payload'->>'evidence_sha256'
-                       AND capture.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
-                 )""",
-            (
-                record_hashes, engagement_id, engagement_id, FINDING_EVIDENCE_EVENT,
-                FINDING_EVIDENCE_PURPOSE, list(CAPTURE_EVENT_TYPES),
-            ),
+            """SELECT engagement_id, finding_id, sha256, record_hash
+               FROM verified_finding_evidence
+               WHERE record_hash = ANY(%s::char(64)[])
+                 AND (%s::uuid IS NULL OR engagement_id = %s)""",
+            (record_hashes, engagement_id, engagement_id),
         ).fetchall()
         return {
             (UUID(str(owner)), str(finding_id), str(digest), str(record_hash))
@@ -170,6 +133,10 @@ class LinkIndex:
                        WHERE engagement_id = ? AND finding_id = ?""",
                     (str(owner), finding_id),
                 ).fetchall()
+            links.extend(conn.execute(
+                """SELECT sha256::text, record_hash::text FROM finding_evidence_receipts
+                   WHERE engagement_id = %s AND finding_id = %s""", (owner, finding_id),
+            ).fetchall())
             if not links:
                 return owner, []
             hashes = list({record_hash for _, record_hash in links})
@@ -215,6 +182,10 @@ class LinkIndex:
                        WHERE engagement_id = ? AND sha256 = ?""",
                     (str(engagement_id), sha256),
                 ).fetchall()
+            links.extend(conn.execute(
+                """SELECT finding_id, record_hash::text FROM finding_evidence_receipts
+                   WHERE engagement_id = %s AND sha256 = %s""", (engagement_id, sha256),
+            ).fetchall())
             if not links:
                 return False
             record_hashes = list({record_hash for _, record_hash in links})

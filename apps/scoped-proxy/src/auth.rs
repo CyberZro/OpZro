@@ -116,8 +116,9 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut decoded = [0; N];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        decoded[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    let mut digits = value.bytes();
+    for byte in &mut decoded {
+        *byte = (nibble(digits.next()?)? << 4) | nibble(digits.next()?)?;
     }
     Some(decoded)
 }

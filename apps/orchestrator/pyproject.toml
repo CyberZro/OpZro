@@ -26,7 +26,7 @@ redops-contracts = { path = "../../packages/contracts-py" }
 [tool.setuptools]
 py-modules = [
     "main", "deps", "engagements", "ledger", "audit_delivery", "signatures", "state_machine",
-    "transition_auth",
+    "transition_auth", "finding_promotions",
 ]
 
 [tool.pytest.ini_options]

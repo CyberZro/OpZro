@@ -64,7 +64,7 @@ def seed_ledger(
 ) -> Seed:
     engagement = uuid4()
     common = {"event_id": str(uuid4()), "engagement_id": str(engagement), "occurred_at": "2026-01-01T00:00:00Z"}
-    transition = {
+    transition: dict[str, object] = {
         **common, "from_state": "EVIDENCE_VERIFICATION", "to_state": "REMEDIATION_SYNTHESIS",
         "actor_type": "HUMAN_OPERATOR", "actor_id": "reviewer", "hitl_signature": None,
     }
@@ -73,7 +73,7 @@ def seed_ledger(
     if evidence_sha256 is not None:
         audit_payload = {"evidence_sha256": evidence_sha256, "evidence_acknowledged": True}
         audit_payload.update(capture_payload_changes or {})
-    capture = {
+    capture: dict[str, object] = {
         **common, "event_id": str(capture_id), "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
         "event_type": "PROXY_REQUEST_COMPLETED" if evidence_sha256 is not None else "policy.denied",
         "payload": audit_payload,
@@ -90,7 +90,7 @@ def seed_ledger(
             "evidence_acknowledged": True,
         }
         link_payload.update(link_payload_changes or {})
-        link = {
+        link: dict[str, object] = {
             **common, "event_id": str(uuid4()), "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
             "event_type": FINDING_EVIDENCE_EVENT, "payload": link_payload,
         }
@@ -235,13 +235,12 @@ def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: P
     assert index.artifacts(seed.finding_id) == []
     assert upload(store, raw) == digest
     assert index.artifacts(seed.finding_id) == [digest]
-    # A restart against a restored database may leave an older local index.
-    # Delete only the synthetic finding; ledger rows are protected by MS0.
-    with psycopg.connect(migrated_database) as conn:
+    # Durable receipts preserve the owning finding. A stale local index
+    # cannot remove or transfer the PostgreSQL association.
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), psycopg.connect(migrated_database) as conn:
         conn.execute("DELETE FROM findings WHERE engagement_id = %s", (seed.engagement_id,))
-    assert index.artifacts(seed.finding_id) == []
-    assert not index.has_linked_evidence(seed.finding_id)
-    assert not index.has_live_artifact_link(seed.engagement_id, digest)
+    assert index.has_live_artifact_link(seed.engagement_id, digest)
+
 
 
 def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path: Path) -> None:

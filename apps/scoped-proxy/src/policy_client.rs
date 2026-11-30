@@ -13,6 +13,7 @@ pub struct PolicyClient {
     orchestrator: Url,
     policy: Url,
     audit_authorization: Option<reqwest::header::HeaderValue>,
+    killswitch_authorization: Option<reqwest::header::HeaderValue>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -154,6 +155,7 @@ impl PolicyClient {
             orchestrator,
             policy,
             audit_authorization: None,
+            killswitch_authorization: None,
         })
     }
 
@@ -165,6 +167,17 @@ impl PolicyClient {
             .map_err(|_| "invalid M4 audit credential")?;
         authorization.set_sensitive(true);
         self.audit_authorization = Some(authorization);
+        Ok(self)
+    }
+
+    pub fn with_killswitch_token(mut self, token: &str) -> Result<Self, &'static str> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid M4 killswitch credential");
+        }
+        let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "invalid M4 killswitch credential")?;
+        authorization.set_sensitive(true);
+        self.killswitch_authorization = Some(authorization);
         Ok(self)
     }
 
@@ -469,11 +482,16 @@ impl PolicyClient {
             _ledger_hash: Option<String>,
             notification_published: bool,
         }
+        let authorization = self
+            .killswitch_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
         let mut url = self.orchestrator.clone();
         url.set_path(&format!("/engagements/{id}/killswitch"));
         let response = self
             .http
             .post(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
@@ -509,11 +527,16 @@ impl PolicyClient {
             allow: bool,
             reason: String,
         }
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(EvaluationError::Unavailable)?;
         let mut evaluate_url = self.policy.clone();
         evaluate_url.set_path("/evaluate");
         let response = self
             .http
             .post(evaluate_url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .json(&Evaluation {
                 manifest_hash: &manifest.digest,
                 request,
