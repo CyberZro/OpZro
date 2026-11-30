@@ -1,4 +1,7 @@
 //! Process-boundary delivery fixtures. All dependencies bind loopback sockets.
+#[path = "auth.rs"]
+mod proxy_auth;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -21,6 +24,8 @@ use tokio::{
 use uuid::Uuid;
 
 pub const ID: &str = "fb66cc64-81d2-4a0e-94db-324575c967c1";
+const PLAN_ID: &str = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1";
+const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 pub const LIMIT: Duration = Duration::from_secs(15);
 pub const REQUEST: &[u8] = b"\x00\xffrequest\r\n\x80";
 pub const RESPONSE: &[u8] = b"\x00\xferesponse\r\n\x81";
@@ -188,6 +193,32 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                             })
                             .to_string()
                             .into_bytes(),
+                                "state":"EVIDENCE_VERIFICATION",
+                                "roe_manifest_hash":state.manifest_hash.clone(),
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        false,
+                        false,
+                    ),
+                    "state" if wire.line.contains("/active-plan ") => (
+                        200,
+                        json!({"plan":{"id":PLAN_ID},"approved_plan_hash":PLAN_HASH})
+                            .to_string()
+                            .into_bytes(),
+                        false,
+                        false,
+                    ),
+                    "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
+                        headers.push(("X-Killswitch-Epoch", "0".into()));
+                        (
+                            200,
+                            json!({"state":"CONTROLLED_VALIDATION","approval":{
+                                "plan_id":"bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+                                "plan_hash":"ab".repeat(32),"action":{}
+                            }})
+                                .to_string()
+                                .into_bytes(),
                             false,
                             false,
                         )
@@ -253,10 +284,24 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     }
                     "policy" => {
                         assert_eq!(wire.line, "POST /evaluate HTTP/1.1");
+                        let evaluation: Value = serde_json::from_slice(&wire.body).unwrap();
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some(b"Bearer delivery-fixture".as_slice())
+                        );
                         state.evaluations += 1;
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
                         headers.push(("X-Policy-Reservation", receipt));
+                        headers.push(("X-Policy-Killswitch-Epoch", "0".into()));
+                        headers.push((
+                            "X-Policy-Plan-ID",
+                            evaluation["approved_plan_id"].as_str().unwrap().to_owned(),
+                        ));
+                        headers.push((
+                            "X-Policy-Plan-Hash",
+                            evaluation["approved_plan_hash"].as_str().unwrap().to_owned(),
+                        ));
                         (
                             200,
                             br#"{"allow":true,"reason":"ALLOWED"}"#.to_vec(),
@@ -523,6 +568,11 @@ impl Fixture {
             .env("EVIDENCE_URL", format!("http://{}", addresses["evidence"]))
             .env("REDIS_URL", format!("redis://{}", addresses["redis"]))
             .env("M4_AUDIT_TOKEN", "delivery-fixture")
+            .env(
+                "SCOPED_PROXY_CLIENT_PUBLIC_KEYS",
+                proxy_auth::bindings(&[(ID, proxy_auth::CLIENT_SEED)]),
+            )
+            .env("M4_KILLSWITCH_TOKEN", "delivery-stop-fixture")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_ORIGIN_CA_FILE")
             .stdout(Stdio::piped())
@@ -576,8 +626,10 @@ impl Fixture {
     pub async fn send(&self) -> TcpStream {
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         let head = format!(
-            "POST http://{}/binary?exact=1 HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nX-Binary: ",
-            self.origin, self.origin
+            "POST http://{}/binary?exact=1 HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\n{}X-Binary: ",
+            self.origin,
+            self.origin,
+            proxy_auth::header(ID)
         );
         let mut bytes = head.into_bytes();
         bytes.extend_from_slice(b"\x81\xfe\r\n");
@@ -599,7 +651,7 @@ impl Fixture {
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         // Relative form fails before M3 evaluation or target egress, while the
         // outbox admission check still exposes any recovery or 5xx barrier.
-        stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",proxy_auth::header(ID)).as_bytes()).await.unwrap();
         read_wire(&mut BufReader::new(stream)).await
     }
     pub async fn wait_admission_available(&self) {
@@ -626,7 +678,7 @@ impl Fixture {
                 let mut stream = TcpStream::connect(self.proxy).await.unwrap();
                 // Relative-form targets are rejected before M3 or any target
                 // socket, so readiness polling cannot itself cause egress.
-                stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                stream.write_all(format!("GET / HTTP/1.1\r\nHost: invalid\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",proxy_auth::header(ID)).as_bytes()).await.unwrap();
                 let response = read_wire(&mut BufReader::new(stream)).await;
                 if response.line.contains("412") { break; }
                 assert!(response.line.contains("400"), "unexpected stop probe: {response:?}");
