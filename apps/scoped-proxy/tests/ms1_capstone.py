@@ -54,12 +54,17 @@ import sys
 import threading
 import time
 import traceback
+from typing import Protocol
 import uuid
 
 REPO = Path(__file__).resolve().parents[3]
 REQUEST_BODY = b"MS1 authorized synthetic request\x00\xff\n"
 RESPONSE_BODY = b"redops-range-web-01: synthetic practice app\x00\xfe\n"
 ATTRIBUTION = "X-Security-Assessment-ID"
+
+
+class Ed25519Signer(Protocol):
+    def sign(self, data: bytes) -> bytes: ...
 
 
 def require(condition: object, message: str) -> None:
@@ -268,14 +273,22 @@ def certificates(workspace: Path) -> tuple[Path, Path]:
     return cert_path, key_path
 
 
+def proxy_capability(private_key: Ed25519Signer, engagement: str) -> str:
+    expiration = int(time.time()) + 240
+    message = f"redops-scoped-proxy-capability-v1\n{engagement}\n{expiration}".encode()
+    return f"{expiration}.{private_key.sign(message).hex()}"
+
+
 def proxied(proxy_port: int, origin_port: int, engagement: str, path: str,
-            ca: Path | None = None) -> tuple[int, bytes]:
+            client_key: Ed25519Signer, ca: Path | None = None) -> tuple[int, bytes]:
     headers = {ATTRIBUTION: engagement.upper(), "Content-Type": "application/octet-stream",
                "Content-Length": str(len(REQUEST_BODY)), "Connection": "close"}
+    authorization = "RedOps-Ed25519 " + proxy_capability(client_key, engagement)
     if ca is None:
         connection = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
         try:
-            connection.request("POST", f"http://127.0.0.1:{origin_port}{path}", REQUEST_BODY, headers)
+            connection.request("POST", f"http://127.0.0.1:{origin_port}{path}", REQUEST_BODY,
+                               {**headers, "Proxy-Authorization": authorization})
             response = connection.getresponse()
             return response.status, response.read()
         finally:
@@ -283,7 +296,8 @@ def proxied(proxy_port: int, origin_port: int, engagement: str, path: str,
     raw = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
     try:
         raw.sendall((f"CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\n"
-                     f"Host: 127.0.0.1:{origin_port}\r\n{ATTRIBUTION}: {engagement.upper()}\r\n\r\n").encode())
+                     f"Host: 127.0.0.1:{origin_port}\r\n{ATTRIBUTION}: {engagement.upper()}\r\n"
+                     f"Proxy-Authorization: {authorization}\r\n\r\n").encode())
         head = bytearray()
         while not head.endswith(b"\r\n\r\n"):
             chunk = raw.recv(1)
@@ -357,10 +371,14 @@ def main() -> int:
     manifests.mkdir()
     keys = Ed25519PrivateKey.generate()
     public = keys.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    client_key = Ed25519PrivateKey.generate()
+    client_public = client_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     (run / "operator-test-key.pem").write_bytes(keys.private_bytes(serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     operator = "ms1-test-operator"
     audit_token = secrets.token_urlsafe(32)
+    stop_token = secrets.token_urlsafe(32)
     processes = Processes(run)
     result: dict[str, object] = {"engagement_id": engagement, "run_dir": str(run),
         "fixture": profile["fixture_urn"], "fixture_sha256": hashlib.sha256(profile_raw).hexdigest(),
@@ -440,7 +458,10 @@ def main() -> int:
                 EVIDENCE_URL=f"http://127.0.0.1:{evidence_port}", OPA_URL=args.opa_url,
                 POLICY_MANIFEST_DIR=str(manifests), EVIDENCE_ROOT=str(run / "evidence"),
                 SCOPED_PROXY_WORKSPACE_DIR=str(workspace.parent),
+                SCOPED_PROXY_CLIENT_PUBLIC_KEYS=json.dumps([{
+                    "engagement_id": engagement, "ed25519_public_key": client_public.hex()}]),
                 SCOPED_PROXY_LISTEN=f"127.0.0.1:{proxy_port}", M4_AUDIT_TOKEN=audit_token,
+                M4_KILLSWITCH_TOKEN=stop_token,
                 SCOPED_PROXY_OUTBOX_DIR=str(run / "proxy-outbox"),
                 SCOPED_PROXY_OUTBOX_MAX_RECORDS=str(args.outbox_max_records),
                 SCOPED_PROXY_OUTBOX_MAX_BYTES=str(args.outbox_max_bytes),
@@ -463,7 +484,8 @@ def main() -> int:
             while True:
                 processes.check()
                 try:
-                    status, body = proxied(proxy_port, http_origin.server_port, engagement, "/ms1/check")
+                    status, body = proxied(proxy_port, http_origin.server_port, engagement,
+                                           "/ms1/check", client_key)
                     if status == 412:
                         break
                     require(status == 503, f"unexpected startup response: {status} {body!r}")
@@ -482,7 +504,8 @@ def main() -> int:
             for source, target in zip(chain, chain[1:]):
                 event = TransitionEvent(event_id=str(uuid.uuid4()), engagement_id=engagement,
                     from_state=source, to_state=target, actor_type=ActorType.HUMAN_OPERATOR,
-                    actor_id=operator, occurred_at=datetime.now(timezone.utc))
+                    actor_id=operator, occurred_at=datetime.now(timezone.utc),
+                    roe_manifest_hash=digest if target == EngagementState.ROE_LOCKED else None)
                 signed = event.model_copy(update={"hitl_signature": Ed25519Signature(
                     signer_id=operator, signature=keys.sign(event.canonical_envelope()).hex())})
                 if source == EngagementState.INIT_SCOPING:
@@ -497,12 +520,14 @@ def main() -> int:
                 transition_hashes.append(answer["ledger_hash"])
             require(json_request(state_url + "/state")[1] == {"state": "CONTROLLED_VALIDATION"}, "M2 state")
             for scheme, origin, ca in [("http", http_origin, None), ("https", https_origin, workspace / "ca.pem")]:
-                status, body = proxied(proxy_port, origin.server_port, engagement, "/ms1/check", ca)
+                status, body = proxied(proxy_port, origin.server_port, engagement,
+                                       "/ms1/check", client_key, ca)
                 require(status == 200 and body == RESPONSE_BODY, f"{scheme} roundtrip failed: {status} {body!r}")
                 hits = origin.snapshot()
                 require(len(hits) == 1 and hits[0] == {"path": "/ms1/check", "body": REQUEST_BODY,
                     "attribution": [engagement]}, f"{scheme} attribution/body: {hits!r}")
-                status, body = proxied(proxy_port, origin.server_port, engagement, "/admin/reset-tenant", ca)
+                status, body = proxied(proxy_port, origin.server_port, engagement,
+                                       "/admin/reset-tenant", client_key, ca)
                 require(status == 403 and json.loads(body)["reason"] == "SCOPE_DENIED", f"{scheme} excluded path: {status} {body!r}")
                 require(len(origin.snapshot()) == 1, f"{scheme} out-of-scope origin hit")
             accounting_key = "redops:policy:v1:" + engagement
@@ -533,7 +558,7 @@ def main() -> int:
                 require(event.actor_id == "scoped-proxy" and event.actor_kind == ActorType.SYSTEM, "audit actor")
                 digest = event.payload["evidence_sha256"]
                 connection = http.client.HTTPConnection("127.0.0.1", evidence_port, timeout=5)
-                connection.request("GET", f"/artifacts/{digest}")
+                connection.request("GET", f"/engagements/{engagement}/artifacts/{digest}")
                 response = connection.getresponse()
                 artifact_bytes = response.read()
                 connection.close()
@@ -552,6 +577,9 @@ def main() -> int:
                 require(artifact["response"]["body_hex"] == RESPONSE_BODY.hex(), "exact response evidence bytes")
                 attribution = [value for name, value in artifact["request"]["headers"] if name.lower() == ATTRIBUTION.lower()]
                 require(attribution == [engagement], "evidence canonical attribution")
+                proxy_credentials = [value for name, value in artifact["request"]["headers"]
+                                     if name.lower() == "proxy-authorization"]
+                require(not proxy_credentials, "evidence retained proxy credentials")
                 require(artifact["response"]["status"] == 200 and artifact["response"]["complete"] is True, "complete response evidence")
                 artifact_digests.append(digest)
             require(evidenced_ports == {http_origin.server_port, https_origin.server_port}, "both origin protocols evidenced")
@@ -573,7 +601,8 @@ def main() -> int:
                 # or claim its client elapsed times measure paired proxy overhead.
                 def timed_request(index: int) -> dict[str, object]:
                     start = time.perf_counter_ns()
-                    status, body = proxied(proxy_port, http_origin.server_port, engagement, "/ms1/check")
+                    status, body = proxied(proxy_port, http_origin.server_port, engagement,
+                                           "/ms1/check", client_key)
                     return {"index": index, "elapsed_ms": (time.perf_counter_ns() - start) / 1_000_000,
                             "status": status, "body_matches": body == RESPONSE_BODY}
                 started = time.perf_counter()
@@ -619,6 +648,7 @@ def main() -> int:
                 result.update(functional_status="incomplete", performance_status="incomplete")
                 benchmark_env = dict(env, M4_LOAD_PROXY_ADDR=f"127.0.0.1:{proxy_port}",
                     M4_LOAD_ENGAGEMENT_ID=engagement, M4_LOAD_CA_PEM=str(workspace / "ca.pem"),
+                    M4_LOAD_CAPABILITY=proxy_capability(client_key, engagement),
                     M4_LOAD_ORIGIN_CERT_PEM=str(cert), M4_LOAD_ORIGIN_KEY_PEM=str(key),
                     M4_LOAD_PROOF_PATH=str(run / "benchmark-proofs.jsonl"))
                 path = run / "benchmark.log"

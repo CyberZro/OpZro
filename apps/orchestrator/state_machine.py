@@ -5,7 +5,7 @@ from enum import StrEnum
 from re import fullmatch
 from uuid import UUID
 
-from contracts.events import EngagementState, TransitionEvent
+from contracts.events import ActorType, EngagementState, TransitionEvent
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from signatures import verify_human_signature
@@ -24,7 +24,19 @@ class Reason(StrEnum):
     PLAN_BINDING_REQUIRED = "PLAN_BINDING_REQUIRED"
     PLAN_NOT_FOUND = "PLAN_NOT_FOUND"
     PLAN_HASH_MISMATCH = "PLAN_HASH_MISMATCH"
+    ROE_BINDING_REQUIRED = "ROE_BINDING_REQUIRED"
+    ROE_MANIFEST_NOT_FOUND = "ROE_MANIFEST_NOT_FOUND"
+    ROE_MANIFEST_HASH_MISMATCH = "ROE_MANIFEST_HASH_MISMATCH"
+    PLAN_ACTION_REQUIRED = "PLAN_ACTION_REQUIRED"
+    PLAN_APPROVAL_INVALID = "PLAN_APPROVAL_INVALID"
+    PLAN_NOT_ACTIVE = "PLAN_NOT_ACTIVE"
+    ROE_BINDING_REQUIRED = "ROE_BINDING_REQUIRED"
+    ROE_MANIFEST_NOT_FOUND = "ROE_MANIFEST_NOT_FOUND"
+    ROE_MANIFEST_HASH_MISMATCH = "ROE_MANIFEST_HASH_MISMATCH"
+    PLAN_ACTION_REQUIRED = "PLAN_ACTION_REQUIRED"
+    PLAN_APPROVAL_INVALID = "PLAN_APPROVAL_INVALID"
     TRANSITION_UNAVAILABLE = "TRANSITION_UNAVAILABLE"
+    CALLER_NOT_AUTHORIZED = "CALLER_NOT_AUTHORIZED"
 
 
 class TransitionDenied(Exception):
@@ -81,12 +93,24 @@ def require_review_transition(
     event: TransitionEvent,
     trusted_keys: Mapping[str, Ed25519PublicKey],
 ) -> None:
-    """Validate the submitted edge and its signer before acquiring a database lock."""
+    """Validate the submitted edge and its signer."""
     source, target = event.from_state, event.to_state
     if (source, target) not in ALLOWED_TRANSITIONS:
         raise TransitionDenied(Reason.ILLEGAL_TRANSITION, 409)
+    # Active validation remains fail-closed while the operator/cockpit approval
+    # workflow is incomplete. A valid signature or plan binding must not turn
+    # this deferred edge into an executable admission authority.
+    if target == EngagementState.CONTROLLED_VALIDATION:
+        raise TransitionDenied(Reason.TRANSITION_UNAVAILABLE, 403)
     signature_required = target in HUMAN_ONLY_TARGET_STATES
+    # Human attribution is authentication, not an unsigned request-body label.
+    # Workload authentication for non-human actors is enforced at the HTTP boundary.
+    signature_required = target in HUMAN_ONLY_TARGET_STATES or event.actor_type == ActorType.HUMAN_OPERATOR
     if signature_required or event.hitl_signature is not None:
         if not verify_human_signature(event, trusted_keys):
-            reason = Reason.HUMAN_SIGNATURE_REQUIRED if signature_required else Reason.INVALID_SIGNATURE
+            reason = (
+                Reason.HUMAN_SIGNATURE_REQUIRED
+                if target in HUMAN_ONLY_TARGET_STATES or event.hitl_signature is None
+                else Reason.INVALID_SIGNATURE
+            )
             raise TransitionDenied(reason, 403)

@@ -40,13 +40,19 @@ def test_create_and_replace_manifest(client: TestClient, service_urls: tuple[str
         assert client.get(f"{path}/{kind}").json() == []
     changed = RoeManifest.model_validate({**document, "execution_mode": "MANUAL"})
     with psycopg.connect(service_urls[0]) as db:
-        assert db.execute("SELECT roe_manifest, roe_signature_hash FROM engagements WHERE id=%s", (eid,)).fetchone() == (
-            document, None,
+        assert db.execute(
+            "SELECT roe_manifest, roe_signature_hash, active_roe_manifest_hash "
+            "FROM engagements WHERE id=%s", (eid,),
+        ).fetchone() == (
+            document, None, None,
         )
         # A duplicate POST must preserve the existing draft.
         assert client.post("/engagements", json=changed.model_dump(mode="json")).status_code == 409
         assert db.execute("SELECT roe_manifest FROM engagements WHERE id=%s", (eid,)).fetchone() == (document,)
-        db.execute("UPDATE engagements SET roe_signature_hash=%s WHERE id=%s", ("0" * 64, eid))
+        db.execute(
+            "UPDATE engagements SET roe_signature_hash=%s, active_roe_manifest_hash=%s WHERE id=%s",
+            ("0" * 64, "1" * 64, eid),
+        )
     updated = client.put(f"{path}/roe", json=changed.model_dump(mode="json"))
     assert updated.status_code == 200, updated.text
     assert updated.json() == {
@@ -54,8 +60,11 @@ def test_create_and_replace_manifest(client: TestClient, service_urls: tuple[str
     }
     assert client.put(f"{path}/roe", json=changed.model_dump(mode="json")).json() == updated.json()
     with psycopg.connect(service_urls[0]) as db:
-        assert db.execute("SELECT roe_manifest, roe_signature_hash FROM engagements WHERE id=%s", (eid,)).fetchone() == (
-            changed.model_dump(mode="json"), None,
+        assert db.execute(
+            "SELECT roe_manifest, roe_signature_hash, active_roe_manifest_hash "
+            "FROM engagements WHERE id=%s", (eid,),
+        ).fetchone() == (
+            changed.model_dump(mode="json"), None, None,
         )
     assert client.get(f"{path}/ledger").json() == []
 
@@ -99,8 +108,9 @@ def test_unencodable_draft_rejections_preserve_state(client: TestClient, service
             assert client.post("/engagements", json=initial).status_code == 201
     with psycopg.connect(service_urls[0]) as db:
         assert db.execute(
-            "SELECT current_state, roe_manifest, roe_signature_hash FROM engagements WHERE id=%s", (eid,),
-        ).fetchone() == ("INIT_SCOPING", initial, None)
+            "SELECT current_state, roe_manifest, roe_signature_hash, active_roe_manifest_hash "
+            "FROM engagements WHERE id=%s", (eid,),
+        ).fetchone() == ("INIT_SCOPING", initial, None, None)
     assert client.get(f"{path}/ledger").json() == []
 
 
@@ -162,8 +172,10 @@ def test_listings_return_only_owned_rows_in_stable_id_order(client: TestClient, 
         ],
         "plans": [
             {"id": "First", "engagement_id": str(eid), "blast_radius": "DESTRUCTIVE",
+             "approved_action": None, "action_digest": None,
              "approver_sig": first_sig, "second_approver_sig": second_sig},
             {"id": "second", "engagement_id": str(eid), "blast_radius": "READ_ONLY",
+             "approved_action": None, "action_digest": None,
              "approver_sig": None, "second_approver_sig": None},
         ],
     }

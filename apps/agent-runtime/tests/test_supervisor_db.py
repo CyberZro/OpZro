@@ -81,6 +81,24 @@ class Database:
                 "event_id": str(uuid4()), "engagement_id": str(engagement_id),
                 "occurred_at": occurred_at, "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
                 "event_type": "EVIDENCE_FIXTURE", "payload": {"synthetic": True},
+            capture_event = {
+                "event_id": str(uuid4()), "engagement_id": str(engagement_id),
+                "occurred_at": occurred_at, "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
+                "event_type": "PROXY_REQUEST_COMPLETED",
+                "payload": {"evidence_sha256": evidence_sha256, "evidence_acknowledged": True},
+            }
+            document = json.dumps(capture_event, sort_keys=True, separators=(",", ":"))
+            capture_hash = hashlib.sha256(bytes.fromhex(previous) + document.encode()).hexdigest()
+            conn.execute(
+                """INSERT INTO immutable_audit_log (payload,prev_record_hash,record_hash)
+                   VALUES (%s::jsonb,%s,%s)""", (document, previous, capture_hash),
+            )
+            previous = capture_hash
+            evidence_event = {
+                **capture_event, "event_id": str(uuid4()), "event_type": "FINDING_EVIDENCE_LINKED",
+                "payload": {"finding_id": finding_id, "engagement_id": str(engagement_id),
+                            "capture_event_id": capture_event["event_id"], "evidence_sha256": evidence_sha256,
+                            "evidence_purpose": "FINDING_VALIDATION", "evidence_acknowledged": True},
             }
             document = json.dumps(evidence_event, sort_keys=True, separators=(",", ":"))
             evidence_hash = hashlib.sha256(bytes.fromhex(previous) + document.encode()).hexdigest()

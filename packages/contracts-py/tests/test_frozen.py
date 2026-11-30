@@ -12,7 +12,8 @@ import contracts
 from contracts.events import AuditEvent, Ed25519Signature, RecordedAuditEvent, TransitionEvent
 from contracts.findings import AssetEdge, AssetNode, AttackChain, Finding, FindingStatus
 from contracts.ledger import LedgerRecord
-from contracts.plans import ValidationPlan
+from contracts.plans import ApprovedAction, ApprovedHeader, ValidationPlan
+from contracts.plans import ActivePlan, ApprovedAction, ApprovedHeader, ValidationPlan
 from contracts.roe import Engagement, RoeManifest
 from contracts.tasks import WorkflowTask
 
@@ -43,9 +44,34 @@ def examples() -> Iterator[BaseModel]:
         audit.model_dump(), event_id="2cd7c35f-c5cd-4e9f-817c-00f0ce7fd2dd",
         engagement_id="340a1421-c1d6-482c-9ed7-a363ffbb6913", occurred_at=event.occurred_at,
     ))
-    yield ValidationPlan.model_validate({
-        "id": "plan-1", "engagement_id": engagement.id, "blast_radius": "READ_ONLY",
+    header = ApprovedHeader(name="authorization", value_hex="4265617265722074657374")
+    yield header
+    action = ApprovedAction.model_validate({
+        "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
+        "path_and_query": "/v1/report?format=json", "headers": [header.model_dump()],
+        "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "expected_delta": "Read the approved report", "max_executions": 1,
+        "expires_at": "2026-12-02T00:00:00Z", "nonce": "05a9df1b-9d97-42f8-b7eb-4cb70f474c42",
     })
+    yield action
+    yield ValidationPlan.model_validate({
+    approved_header = ApprovedHeader(name="x-validation-mode", value_hex="73616665")
+    yield approved_header
+    approved_action = ApprovedAction.model_validate({
+        "scheme": "https", "authority": "api.example.com:443", "method": "GET",
+        "path_and_query": "/validate", "headers": [approved_header],
+        "body_sha256": "00" * 32, "expected_delta": "The test marker is present",
+        "max_executions": 1, "expires_at": "2026-12-01T12:30:00Z",
+        "nonce": "d24b8718-3b63-4520-b887-7e33422f1129",
+    })
+    yield approved_action
+    plan = ValidationPlan.model_validate({
+        "id": "plan-1", "engagement_id": engagement.id, "blast_radius": "READ_ONLY",
+        "approved_action": approved_action,
+    })
+    yield plan
+    yield ActivePlan(plan_id="bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+                     plan_hash="ab" * 32, action=approved_action)
     yield WorkflowTask.model_validate({
         "id": "task-1", "engagement_id": engagement.id, "mode": "MANUAL_ONLY",
     })

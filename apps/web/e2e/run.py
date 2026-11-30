@@ -57,6 +57,7 @@ class TestSession:
     report_id: str
     signer_path: Path
     audit_token: str
+    stop_token: str
     public_key: str
 
 
@@ -116,6 +117,7 @@ def start_session(stack: ExitStack, work_dir: Path) -> tuple[TestSession, Ed2551
         report_id=str(uuid4()),
         signer_path=signer_path,
         audit_token=secrets.token_urlsafe(24),
+        stop_token=secrets.token_urlsafe(24),
         public_key=key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex(),
     )
     with Redis.from_url(session.redis, socket_connect_timeout=2, socket_timeout=2) as redis:
@@ -292,14 +294,26 @@ def start_service(stack: ExitStack, session: TestSession, name: str, env: dict[s
 
 
 def link_evidence(session: TestSession, orchestrator: str, evidence: str, *, engagement: str, finding: str) -> None:
-    receipt = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
-        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "EVIDENCE_FIXTURE",
-        "payload": {"synthetic": True},
-    }), headers={"Content-Type": "application/json", "Authorization": f"Bearer {session.audit_token}"})
     artifact = http(f"{evidence}/artifacts", method="PUT", data=ARTIFACT,
                     headers={"Content-Type": "application/octet-stream"})
     if artifact["sha256"] != sha256(ARTIFACT).hexdigest():
         raise RuntimeError("Synthetic artifact digest diverged")
+    capture_event_id = str(uuid4())
+    audit_headers = {
+        "Content-Type": "application/json", "Authorization": f"Bearer {session.audit_token}",
+    }
+    http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "PROXY_REQUEST_COMPLETED",
+        "payload": {"evidence_sha256": artifact["sha256"], "evidence_acknowledged": True},
+    }), headers=audit_headers | {"Idempotency-Key": capture_event_id})
+    receipt = http(f"{orchestrator}/engagements/{engagement}/audit-events", method="POST", data=canonical({
+        "actor_kind": "SYSTEM", "actor_id": "scoped-proxy", "event_type": "FINDING_EVIDENCE_LINKED",
+        "payload": {
+            "engagement_id": engagement, "finding_id": finding, "evidence_sha256": artifact["sha256"],
+            "evidence_purpose": "FINDING_VALIDATION", "capture_event_id": capture_event_id,
+            "evidence_acknowledged": True,
+        },
+    }), headers=audit_headers)
     http(f"{evidence}/link", method="POST", data=canonical({"engagement_id": engagement,
          "finding_id": finding, "sha256": artifact["sha256"], "record_hash": receipt["record_hash"]}),
          headers={"Content-Type": "application/json"})
@@ -362,6 +376,7 @@ def main() -> int:
         services = {**base, "PYTHONPATH": str(REPO / "packages/contracts-py"),
                     "DATABASE_URL": session.postgres, "REDIS_URL": session.redis,
                     "M4_AUDIT_TOKEN": session.audit_token,
+                    "OPERATOR_KILLSWITCH_TOKEN": session.stop_token,
                     "ORCHESTRATOR_OPERATOR_PUBLIC_KEYS": json.dumps({OPERATOR: session.public_key}),
                     "EVIDENCE_ROOT": str(work_dir / "evidence")}
         orchestrator = start_service(stack, session, "orchestrator", services)
@@ -399,6 +414,7 @@ def main() -> int:
         if wait_for(ready, "Vite proxy") != {"state": "INIT_SCOPING"}:
             raise RuntimeError("Configured proxy did not reach the disposable orchestrator")
         test_env = {**base, "M10_WEB_URL": web, "M10_OPERATOR": OPERATOR, "M10_SIGNER_PATH": str(session.signer_path),
+                    "M10_KILLSWITCH_TOKEN": session.stop_token,
                     "M10_LOCK_ID": session.lock_id, "M10_STOP_ID": session.stop_id,
                     "M10_REVIEW_ID": session.review_id, "M10_REPORT_ID": session.report_id,
                     "M10_SNAPSHOT_PATH": str(snapshot), "M10_PYTHON": sys.executable,

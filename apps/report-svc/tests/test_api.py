@@ -30,6 +30,7 @@ DIGEST = hashlib.sha256(b"stored synthetic evidence").hexdigest()
 FINDINGS_PATH = f"/engagements/{OWNER}/findings"
 LEDGER_PATH = f"/engagements/{OWNER}/ledger"
 EVIDENCE_PATH = f"/findings/{FINDING}/evidence"
+ARTIFACT_PREFIX = f"/engagements/{OWNER}/artifacts/"
 FIXTURES = Path(__file__).resolve().parents[3] / "tests/fixtures"
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 CHAIN_ID = "review-chain-01"
@@ -122,9 +123,9 @@ class SourceFixture:
                 assert request.url.params.get("engagement_id") == str(OWNER)
                 finding_id = path.removeprefix("/findings/").removesuffix("/evidence")
                 return httpx.Response(200, json=self.evidence[finding_id])
-            if path.startswith("/artifacts/"):
+            if path.startswith(ARTIFACT_PREFIX):
                 assert not request.url.params
-                content = self.artifacts.get(path.removeprefix("/artifacts/"))
+                content = self.artifacts.get(path.removeprefix(ARTIFACT_PREFIX))
                 return httpx.Response(404) if content is None else httpx.Response(200, content=content)
         pytest.fail(f"Unexpected service request {request.method} {request.url}")
 
@@ -167,7 +168,7 @@ def source(tmp_path: Path) -> SourceFixture:
         directory, key, manifest,
         [{"id": FINDING, "engagement_id": str(OWNER), "title": "Recorded review finding",
           "confidence_score": 0.92, "cvss_score": None, "status": "CONFIRMED"}],
-        ledger_rows(key), {FINDING: [{"sha256": DIGEST, "url": f"/artifacts/{DIGEST}"}]},
+        ledger_rows(key), {FINDING: [{"sha256": DIGEST, "url": ARTIFACT_PREFIX + DIGEST}]},
     )
 
 
@@ -204,7 +205,7 @@ def chain_source(source: SourceFixture) -> SourceFixture:
             content = f"Synthetic reviewed observation {finding_id} record {evidence_number}".encode()
             digest = hashlib.sha256(content).hexdigest()
             source.artifacts[digest] = content
-            links.append({"sha256": digest, "url": f"/artifacts/{digest}"})
+            links.append({"sha256": digest, "url": ARTIFACT_PREFIX + digest})
         source.evidence[finding_id] = links
         notes[finding_id] = {
             "technique_summary": f"The assessment ledger records observation {number}.",
@@ -450,8 +451,8 @@ def test_attack_chain_narrative_renders_all_verified_hops(chain_source: SourceFi
 
     nodes = chain_source.chain_paths[0].node_ids
     assert chain_source.graph_requests == [{"engagement_id": str(OWNER), "src": str(nodes[0]), "dst": str(nodes[-1])}]
-    assert sorted(request.url.path for request in chain_source.requests if request.url.path.startswith("/artifacts/")) == [
-        f"/artifacts/{digest}" for digest in sorted(chain_source.artifacts)
+    assert sorted(request.url.path for request in chain_source.requests if request.url.path.startswith(ARTIFACT_PREFIX)) == [
+        ARTIFACT_PREFIX + digest for digest in sorted(chain_source.artifacts)
     ]
     for text in texts:
         assert all(label in text for label in ("Attack narratives", CHAIN_ID, "CHAIN_DERIVED", "OPERATOR_PROVIDED"))
@@ -508,18 +509,17 @@ def test_attack_chain_refuses_unresolvable_evidence_even_with_override(
     )
 
 
-def test_attack_chain_labels_false_positive_and_operator_override(chain_source: SourceFixture) -> None:
+def test_attack_chain_refuses_false_positive_even_with_operator_override(chain_source: SourceFixture) -> None:
     write_override(chain_source)
     chain_source.findings[1]["status"] = "FALSE_POSITIVE"
+    finding_id = chain_source.chain_paths[0].hops[1].finding_id
     with chain_source.client() as connected:
-        texts = narrative_texts(render(connected, ["attack_narratives"]))
-    for text in texts:
-        assert "FALSE_POSITIVE" in text
-        assert "Recorded access to ecs-task-role" in text
-        assert "CHAIN_DERIVED" in text
-        assert "OPERATOR_PROVIDED" in text and "override" in text.lower()
-        assert OPERATOR_OVERRIDE in text
-        assert "The reviewed path reached the critical role." in text
+        response = render(connected, ["attack_narratives"])
+    assert_refused(response, 409)
+    assert response.json()["detail"] == (
+        f"Attack chain '{CHAIN_ID}', hop 2, finding '{finding_id}': finding disposition must be CONFIRMED"
+    )
+    assert not chain_source.graph_requests
 
 
 def test_attack_chain_does_not_relax_finding_refusal_gate(chain_source: SourceFixture) -> None:
@@ -538,6 +538,24 @@ def test_attack_chain_change_during_render_prevents_release(chain_source: Source
         response = render(connected, ["attack_narratives"])
     assert_refused(response, 409)
     assert response.json()["detail"] == "Attack chains changed during rendering. Review and retry."
+
+
+def test_attack_chain_disposition_change_before_render_prevents_release(
+    chain_source: SourceFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chain_source.next_findings = [
+        {**finding, "status": "FALSE_POSITIVE"} if index == 1 else finding
+        for index, finding in enumerate(chain_source.findings)
+    ]
+
+    def unexpected_render(*args: object, **kwargs: object) -> None:
+        pytest.fail("Document rendering started with a changed finding snapshot")
+
+    monkeypatch.setattr("main.render_report", unexpected_render)
+    with chain_source.client() as connected:
+        response = render(connected, ["attack_narratives"])
+    assert_refused(response, 409)
+    assert response.json()["detail"] == "Findings changed during rendering. Review and retry."
 
 
 @pytest.mark.parametrize("graph_state", ["unreachable", "different-path"])

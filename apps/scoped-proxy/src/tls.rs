@@ -1,19 +1,15 @@
 //! Ingress diagnostic for an already acknowledged CONNECT. The listener keeps
 //! denying before 200 while the origin transport is unavailable.
 
-use std::{fmt::Write as _, io, time::Duration};
+use std::{fmt::Write as _, future::Future, io, time::Duration};
 
 use bytes::Bytes;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
-
-use crate::evidence_client::{EvidenceClient, EvidenceError};
-use crate::policy_client::{AuditError, PolicyClient};
 
 const MAX_PREFIX: usize = 16;
 const MAX_WAIT: Duration = Duration::from_millis(250);
@@ -25,7 +21,16 @@ pub enum RejectionReason {
     TunnelIdleTimeout,
 }
 
-#[derive(Debug, Serialize)]
+impl RejectionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpaqueTunnelNotAllowed => "OPAQUE_TUNNEL_NOT_ALLOWED",
+            Self::TunnelIdleTimeout => "TUNNEL_IDLE_TIMEOUT",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct RejectionRecord {
     pub diagnostic_id: Uuid,
     pub engagement_id: Uuid,
@@ -36,8 +41,7 @@ pub struct RejectionRecord {
 #[derive(Debug)]
 pub struct RejectedTunnel {
     pub record: RejectionRecord,
-    pub evidence_result: Result<(), EvidenceError>,
-    pub audit_result: Result<String, AuditError>,
+    pub durable: bool,
     pub read_error: Option<io::Error>,
     pub close_result: io::Result<()>,
 }
@@ -54,15 +58,19 @@ pub enum Ingress<S> {
 }
 
 /// Inspect at most sixteen client bytes under one deadline across all reads.
-/// The caller supplies a unique diagnostic ID and a trusted evidence endpoint.
-pub async fn classify_ingress<S: AsyncRead + AsyncWrite + Unpin>(
+/// Persist every rejection before closing; candidates never invoke the sink.
+pub async fn classify_ingress<S, P, F>(
     mut client: S,
     engagement_id: Uuid,
     diagnostic_id: Uuid,
     peek_timeout: Duration,
-    evidence: &EvidenceClient,
-    policy: &PolicyClient,
-) -> Ingress<S> {
+    persist_rejection: P,
+) -> Ingress<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    P: FnOnce(RejectionRecord) -> F,
+    F: Future<Output = bool>,
+{
     let deadline = Instant::now() + peek_timeout.min(MAX_WAIT);
     let mut prefix = [0_u8; MAX_PREFIX];
     let mut len = 0;
@@ -98,13 +106,6 @@ pub async fn classify_ingress<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    let close_result = timeout(MAX_WAIT, async {
-        let flush = client.flush().await;
-        let shutdown = client.shutdown().await;
-        flush.and(shutdown)
-    })
-    .await
-    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
     let mut prefix_hex = String::with_capacity(len * 2);
     for byte in &prefix[..len] {
         write!(prefix_hex, "{byte:02x}").expect("writing to a String is infallible");
@@ -115,24 +116,17 @@ pub async fn classify_ingress<S: AsyncRead + AsyncWrite + Unpin>(
         reason,
         prefix_hex,
     };
-    let artifact = serde_json::to_vec(&record).expect("UUIDs, strings and unit variants serialize");
-    let digest = format!("{:x}", Sha256::digest(&artifact));
-    let evidence_result = evidence.put(Bytes::from(artifact)).await;
-    let audit_result = policy
-        .audit_event(
-            engagement_id,
-            diagnostic_id,
-            "TUNNEL_REJECTED",
-            serde_json::json!({
-                "reason":record.reason, "prefix_hex":record.prefix_hex, "phase":"after_200",
-                "evidence_sha256":digest, "evidence_acknowledged":evidence_result.is_ok()
-            }),
-        )
-        .await;
+    let durable = persist_rejection(record.clone()).await;
+    let close_result = timeout(MAX_WAIT, async {
+        let flush = client.flush().await;
+        let shutdown = client.shutdown().await;
+        flush.and(shutdown)
+    })
+    .await
+    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
     Ingress::Rejected(RejectedTunnel {
         record,
-        evidence_result,
-        audit_result,
+        durable,
         read_error,
         close_result,
     })

@@ -18,6 +18,8 @@ CREATE TABLE engagements (
     current_state engagement_state NOT NULL DEFAULT 'INIT_SCOPING',
     roe_manifest jsonb,
     roe_signature_hash char(64) CHECK (roe_signature_hash ~ '^[0-9a-f]{64}$'),
+    active_roe_manifest_hash char(64)
+        CHECK (active_roe_manifest_hash ~ '^[0-9a-f]{64}$'),
     CHECK (roe_manifest IS NULL OR (
         jsonb_typeof(roe_manifest -> 'engagement_id') = 'string'
         AND (roe_manifest ->> 'engagement_id')::uuid = id
@@ -89,15 +91,43 @@ CREATE TABLE validation_plans (
     engagement_id uuid NOT NULL REFERENCES engagements (id),
     id text NOT NULL CHECK (id <> ''),
     blast_radius blast_radius NOT NULL,
+    -- Null only for legacy/proposed rows, which M2 refuses to activate.
+    approved_action jsonb,
+    action_digest char(64) CHECK (action_digest ~ '^[0-9a-f]{64}$'),
+    approved_action jsonb CHECK (approved_action IS NULL OR (
+        jsonb_typeof(approved_action) = 'object'
+        AND approved_action - ARRAY[
+            'scheme', 'authority', 'method', 'path_and_query', 'headers', 'body_sha256',
+            'expected_delta', 'max_executions', 'expires_at', 'nonce'
+        ] = '{}'::jsonb
+        AND approved_action ->> 'scheme' IN ('http', 'https')
+        AND jsonb_typeof(approved_action -> 'authority') = 'string'
+        AND jsonb_typeof(approved_action -> 'method') = 'string'
+        AND jsonb_typeof(approved_action -> 'path_and_query') = 'string'
+        AND jsonb_typeof(approved_action -> 'headers') = 'array'
+        AND approved_action ->> 'body_sha256' ~ '^[0-9a-f]{64}$'
+        AND jsonb_typeof(approved_action -> 'expected_delta') = 'string'
+        AND jsonb_typeof(approved_action -> 'max_executions') = 'number'
+        AND jsonb_typeof(approved_action -> 'expires_at') = 'string'
+        AND jsonb_typeof(approved_action -> 'nonce') = 'string'
+    ) IS TRUE),
     approver_sig ed25519_signature,
     second_approver_sig ed25519_signature,
     PRIMARY KEY (engagement_id, id),
+    CHECK ((approved_action IS NULL) = (action_digest IS NULL)),
+    CHECK (approved_action IS NULL OR (
+        jsonb_typeof(approved_action) = 'object' AND approver_sig IS NOT NULL
+    ) IS TRUE),
     CHECK (blast_radius <> 'DESTRUCTIVE' OR (
         approver_sig IS NOT NULL AND second_approver_sig IS NOT NULL
         AND approver_sig ->> 'signer_id' <> second_approver_sig ->> 'signer_id'
         AND approver_sig ->> 'signature' <> second_approver_sig ->> 'signature'
     ))
 );
+
+CREATE UNIQUE INDEX validation_plans_action_nonce_idx
+    ON validation_plans ((approved_action ->> 'nonce'))
+    WHERE approved_action IS NOT NULL;
 
 CREATE TABLE attack_chains (
     engagement_id uuid NOT NULL REFERENCES engagements (id),
@@ -134,6 +164,48 @@ CREATE TRIGGER audit_log_append_only
 BEFORE UPDATE OR DELETE OR TRUNCATE ON immutable_audit_log
 FOR EACH STATEMENT EXECUTE FUNCTION reject_audit_log_mutation();
 
+CREATE FUNCTION reject_approved_plan_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM immutable_audit_log
+        WHERE engagement_id = OLD.engagement_id
+          AND payload->>'to_state' = 'CONTROLLED_VALIDATION'
+          AND payload->>'approved_plan_id' = OLD.id
+    ) THEN
+        RAISE EXCEPTION 'an approved validation plan is immutable (%)', TG_OP
+            USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER approved_plan_immutable
+BEFORE UPDATE OR DELETE ON validation_plans
+FOR EACH ROW EXECUTE FUNCTION reject_approved_plan_mutation();
+
+CREATE FUNCTION reject_validation_plan_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM validation_plans AS p
+        JOIN immutable_audit_log AS l ON l.engagement_id = p.engagement_id
+        WHERE l.payload->>'to_state' = 'CONTROLLED_VALIDATION'
+          AND l.payload->>'approved_plan_id' = p.id
+    ) THEN
+        RAISE EXCEPTION 'validation plans containing approvals cannot be truncated'
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER validation_plan_no_truncate
+BEFORE TRUNCATE ON validation_plans
+FOR EACH STATEMENT EXECUTE FUNCTION reject_validation_plan_truncate();
 CREATE TABLE finding_evidence_receipts (
     engagement_id uuid NOT NULL,
     finding_id text NOT NULL,
@@ -145,6 +217,45 @@ CREATE TABLE finding_evidence_receipts (
     FOREIGN KEY (engagement_id, ledger_seq_id, record_hash)
         REFERENCES immutable_audit_log (engagement_id, seq_id, record_hash)
 );
+
+CREATE VIEW verified_finding_evidence AS
+SELECT l.engagement_id,
+       l.payload->'payload'->>'finding_id' AS finding_id,
+       l.payload->'payload'->>'evidence_sha256' AS sha256,
+       l.record_hash, l.seq_id AS ledger_seq_id
+FROM immutable_audit_log l
+JOIN findings f
+  ON f.engagement_id = l.engagement_id
+ AND f.id = l.payload->'payload'->>'finding_id'
+WHERE l.payload->>'actor_kind' = 'SYSTEM'
+  AND l.payload->>'actor_id' = 'scoped-proxy'
+  AND l.payload->>'event_type' = 'FINDING_EVIDENCE_LINKED'
+  AND l.payload->'payload'->>'engagement_id' = l.engagement_id::text
+  AND l.payload->'payload'->>'evidence_purpose' = 'FINDING_VALIDATION'
+  AND l.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+  AND (
+      SELECT count(*) FROM immutable_audit_log duplicate
+      WHERE duplicate.record_hash = l.record_hash
+  ) = 1
+  AND (
+      SELECT count(*) FROM immutable_audit_log capture_id
+      WHERE capture_id.engagement_id = l.engagement_id
+        AND capture_id.payload->>'event_id' =
+            l.payload->'payload'->>'capture_event_id'
+  ) = 1
+  AND EXISTS (
+      SELECT 1 FROM immutable_audit_log capture
+      WHERE capture.engagement_id = l.engagement_id
+        AND capture.payload->>'event_id' =
+            l.payload->'payload'->>'capture_event_id'
+        AND capture.seq_id < l.seq_id
+        AND capture.payload->>'actor_kind' = 'SYSTEM'
+        AND capture.payload->>'actor_id' = 'scoped-proxy'
+        AND capture.payload->>'event_type' IN ('PROXY_REQUEST_COMPLETED', 'PROXY_REQUEST_INCOMPLETE')
+        AND capture.payload->'payload'->>'evidence_sha256' =
+            l.payload->'payload'->>'evidence_sha256'
+        AND capture.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+  );
 
 CREATE FUNCTION reject_evidence_receipt_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -230,6 +341,11 @@ BEGIN
              WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
                AND receipt.sha256::text = $3 AND receipt.record_hash::text = $4)',
             TG_TABLE_SCHEMA
+             JOIN %I.verified_finding_evidence AS link
+               USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
+             WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
+               AND receipt.sha256::text = $3 AND receipt.record_hash::text = $4)',
+            TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
         ) INTO qualifying_evidence USING NEW.engagement_id, NEW.id,
             promotion->>'evidence_sha256', promotion->>'evidence_record_hash';
         IF NOT qualifying_evidence THEN

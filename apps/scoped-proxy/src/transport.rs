@@ -37,11 +37,14 @@ use uuid::Uuid;
 
 use crate::{
     Reply,
-    breaker::Breaker,
+    breaker::{Breaker, cancel_reservation},
     delivery::Outbox,
     deny,
     evidence_client::EvidenceClient,
-    policy_client::{BoundManifest, EvaluationError, PolicyClient, PolicyRequest},
+    policy_client::{BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest},
+    policy_client::{
+        BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest,
+    },
     stop_response,
 };
 
@@ -90,8 +93,10 @@ impl Timing {
             if matches!(
                 phase,
                 "state"
+                    | "plan"
                     | "admission_lock"
                     | "evaluate"
+                    | "killswitch_epoch"
                     | "resolve"
                     | "origin_status"
                     | "body"
@@ -190,6 +195,7 @@ pub struct Transport {
     redis: redis::Client,
     evidence: Option<EvidenceClient>,
     outbox: Option<Outbox>,
+    rejection_outbox: Option<Outbox>,
     workspaces: Arc<HashMap<Uuid, Workspace>>,
     root: Option<PathBuf>,
     tls_sessions: Arc<tokio::sync::Semaphore>,
@@ -201,7 +207,18 @@ struct Destination {
     host: String,
     port: u16,
     path: String,
+    path_and_query: String,
     url: reqwest::Url,
+}
+
+impl Destination {
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
 }
 
 fn bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
@@ -283,6 +300,11 @@ impl Transport {
             }
         }
         let outbox = Outbox::from_environment()?;
+        let rejection_outbox = if let Some(outbox) = &outbox {
+            Some(outbox.clone())
+        } else {
+            Outbox::from_environment_variable("SCOPED_PROXY_REJECTION_OUTBOX_DIR")?
+        };
         if let Some(outbox) = &outbox {
             outbox.start(
                 evidence.clone().ok_or("outbox requires evidence service")?,
@@ -292,6 +314,14 @@ impl Transport {
                     .map(|(id, workspace)| (*id, workspace.accounting.clone()))
                     .collect(),
             );
+        } else if let Some(outbox) = &rejection_outbox {
+            outbox.start(
+                evidence
+                    .clone()
+                    .ok_or("rejection outbox requires evidence service")?,
+                policy.clone(),
+                HashMap::new(),
+            );
         }
         Ok(Self {
             policy,
@@ -299,6 +329,7 @@ impl Transport {
             redis,
             evidence,
             outbox,
+            rejection_outbox,
             workspaces: Arc::new(workspaces),
             root,
             tls_sessions: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -340,8 +371,18 @@ impl Transport {
     pub fn provisioned(&self, id: Uuid) -> bool {
         self.workspaces.contains_key(&id) && self.evidence.is_some()
     }
+    pub fn manifest_digest(&self, id: Uuid) -> Option<&str> {
+        self.workspaces
+            .get(&id)
+            .map(|workspace| workspace.manifest.digest())
+    }
     pub fn evidence(&self) -> Option<&EvidenceClient> {
         self.evidence.as_ref()
+    pub fn rejection_outbox(&self) -> Option<&Outbox> {
+        self.rejection_outbox.as_ref()
+    }
+    pub fn engagements(&self) -> Vec<Uuid> {
+        self.workspaces.keys().copied().collect()
     }
 
     /// State has already been checked by the listener; TLS inner requests use
@@ -387,7 +428,10 @@ impl Transport {
             let state = tokio::select! {
                 biased;
                 () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
-                result = Timing::measure_work(&timing, self.policy.check_state(id)) => result,
+                result = Timing::measure_work(
+                    &timing,
+                    self.policy.check_state(id, self.manifest_digest(id)),
+                ) => result,
             };
             Timing::record(&timing, "state", phase_started);
             match state {
@@ -451,10 +495,34 @@ impl Transport {
         strip_hop_headers(&mut parts.headers);
         parts.headers.remove(header::HOST);
         parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove("x-security-assessment-id");
+        let policy_headers = policy_headers(&parts.headers);
+        let policy_headers = canonical_headers(&parts.headers);
         parts.headers.insert(
             "x-security-assessment-id",
             HeaderValue::from_str(&id.to_string()).unwrap(),
         );
+        let authority = destination.authority();
+        let body_sha256 = format!("{:x}", Sha256::digest(&body));
+        let request_digest = exact_request_digest(
+            destination.url.scheme(),
+            &authority,
+            parts.method.as_str(),
+            &destination.path_and_query,
+            &policy_headers,
+            &body_sha256,
+        );
+        let phase_started = Instant::now();
+        let plan = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
+            result = Timing::measure_work(&timing, self.policy.active_plan(id)) => match result {
+                Ok(plan) => plan,
+                Err(EvaluationError::Denied(reason)) => return deny(StatusCode::FORBIDDEN, reason),
+                Err(EvaluationError::Unavailable) => return deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE"),
+            }
+        };
+        Timing::record(&timing, "state", phase_started);
         let phase_started = Instant::now();
         let ip = tokio::select! {
             biased;
@@ -484,6 +552,12 @@ impl Transport {
             },
         };
         Timing::record(&timing, "admission_lock", phase_started);
+        if self.breaker.settlement_pending(id) {
+            return deny(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "POLICY_COMPLETION_UNAVAILABLE",
+            );
+        }
         if self
             .outbox
             .as_ref()
@@ -491,27 +565,112 @@ impl Transport {
         {
             return deny(StatusCode::SERVICE_UNAVAILABLE, "OUTBOX_UNAVAILABLE");
         }
+        // Recheck M2 immediately before asking M3 to reserve capacity. The
+        // listener check can become stale while a request body or DNS answer is
+        // pending; a matching CONTROLLED_VALIDATION digest remains paused here.
+        let phase_started = Instant::now();
+        let state = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
+            result = Timing::measure_work(
+                &timing,
+                self.policy.check_state(id, Some(workspace.manifest.digest())),
+            ) => result,
+        };
+        Timing::record(&timing, "state", phase_started);
+        match state {
+            Ok(()) => (),
+            Err(crate::policy_client::StateError::PreconditionFailed) => {
+                return deny(StatusCode::PRECONDITION_FAILED, "PRECONDITION_FAILED");
+            }
+            Err(crate::policy_client::StateError::Unavailable) => {
+                return deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE");
+            }
+        }
         let timestamp = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .expect("UTC timestamp");
+        let phase_started = Instant::now();
+        let approved_plan = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
+            result = Timing::measure_work(&timing, self.policy.active_plan(id)) => match result {
+                Ok(binding) => binding,
+                Err(crate::policy_client::StateError::PreconditionFailed) => {
+                    return deny(StatusCode::PRECONDITION_FAILED, "PLAN_NOT_ACTIVE");
+                }
+                Err(crate::policy_client::StateError::Unavailable) => {
+                    return deny(StatusCode::SERVICE_UNAVAILABLE, "PLAN_UNAVAILABLE");
+                }
+            }
+        };
+        Timing::record(&timing, "plan", phase_started);
+        let authority = if destination.host.contains(':') {
+            format!("[{}]:{}", destination.host, destination.port)
+        } else {
+            format!("{}:{}", destination.host, destination.port)
+        };
+        let body_sha256 = format!("{:x}", Sha256::digest(&body));
         let policy_request = PolicyRequest {
             method: parts.method.as_str(),
+            scheme: destination.url.scheme(),
+            authority: &authority,
             host: &destination.host,
             ip,
             path: &destination.path,
+            path_and_query: &destination.path_and_query,
+            headers: &policy_headers,
+            body_sha256: &body_sha256,
             ts: &timestamp,
+            approved_plan_id: approved_plan.id,
+            approved_plan_hash: &approved_plan.digest,
+            scheme: destination.url.scheme(),
+            authority: &authority,
+            path_and_query: &destination.path_and_query,
+            headers: policy_headers,
+            body_sha256: &body_sha256,
+            request_digest: &request_digest,
         };
         let phase_started = Instant::now();
         let reservation = tokio::select! {
             biased;
             () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
-            result = Timing::measure_work(&timing, self.policy.evaluate(&workspace.manifest, &policy_request)) => match result {
+            result = Timing::measure_work(&timing, self.policy.evaluate(&workspace.manifest, &plan, &policy_request)) => match result {
                 Ok(receipt) => receipt,
                 Err(EvaluationError::Denied(reason)) => return deny(StatusCode::FORBIDDEN, reason),
                 Err(EvaluationError::Unavailable) => return deny(StatusCode::SERVICE_UNAVAILABLE, "POLICY_UNAVAILABLE"),
             }
         };
         Timing::record(&timing, "evaluate", phase_started);
+        let phase_started = Instant::now();
+        let epoch_check = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => Err(crate::policy_client::StateError::PreconditionFailed),
+            result = Timing::measure_work(
+                &timing,
+                self.policy.check_authority(id, &reservation),
+            ) => result,
+        };
+        Timing::record(&timing, "killswitch_epoch", phase_started);
+        if let Err(error) = epoch_check {
+            // The reservation CAS and this cancellation share M3's exact
+            // receipt. No origin status is fabricated and the rate debit is
+            // retained. Cleanup cannot delay the emergency denial; M3 keeps
+            // the worker slot fail-closed until this exact CAS succeeds.
+            let redis = self.redis.clone();
+            tokio::spawn(async move {
+                let _ = cancel_reservation(&redis, id, reservation.id).await;
+            });
+            drop(admission_lock);
+            return match error {
+                crate::policy_client::StateError::PreconditionFailed => {
+                    stop_response(&self.breaker)
+                }
+                crate::policy_client::StateError::Unavailable => {
+                    deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE")
+                }
+            };
+        }
         drop(admission_lock);
         // Own all work from reservation onward. Dropping the client response
         // future cannot cancel evidence/accounting after an origin status.
@@ -520,7 +679,7 @@ impl Transport {
             transport
                 .execute(
                     id,
-                    reservation,
+                    reservation.id,
                     parts.method,
                     parts.headers,
                     body,
@@ -572,11 +731,7 @@ impl Transport {
         outbox_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Reply {
         let workspace = &self.workspaces[&id];
-        let authority = if destination.host.contains(':') {
-            format!("[{}]:{}", destination.host, destination.port)
-        } else {
-            format!("{}:{}", destination.host, destination.port)
-        };
+        let authority = destination.authority();
         headers.insert(header::HOST, HeaderValue::from_str(&authority).unwrap());
         headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         headers.insert(
@@ -641,6 +796,14 @@ impl Transport {
                 .observe_status(id, reservation, status.as_u16());
             self.breaker.observe_final_status(
                 id,
+                status.as_u16(),
+                workspace.manifest.breaker_threshold(),
+                &self.policy,
+            );
+        } else {
+            self.breaker.observe_unsettled_final_status(
+                id,
+                reservation,
                 status.as_u16(),
                 workspace.manifest.breaker_threshold(),
                 &self.policy,
@@ -741,14 +904,7 @@ impl Transport {
         let phase_started = Instant::now();
         let settled = self
             .breaker
-            .settle(
-                &self.redis,
-                &self.policy,
-                id,
-                reservation,
-                status.as_u16(),
-                workspace.manifest.breaker_threshold(),
-            )
+            .settle(&self.redis, id, reservation, status.as_u16())
             .await
             .is_ok();
         Timing::record(&timing, "settle", phase_started);
@@ -876,22 +1032,23 @@ pub fn target(authority: &str, default_port: u16) -> Result<TunnelTarget, &'stat
     }
     let authority: hyper::http::uri::Authority =
         authority.parse().map_err(|_| "INVALID_DESTINATION")?;
-    let host = authority
+    let mut host = authority
         .host()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    if host.parse::<IpAddr>().is_err()
-        && (host.len() > 253
-            || host.trim_end_matches('.').split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            }))
+    if let Ok(address) = host.parse::<IpAddr>() {
+        host = address.to_string();
+    } else if host.len() > 253
+        || host.trim_end_matches('.').split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
     {
         return Err("INVALID_DESTINATION");
     }
@@ -991,6 +1148,7 @@ fn destination<B>(
         host: parsed.host,
         port: parsed.port,
         path: path.to_owned(),
+        path_and_query: path_and_query.to_owned(),
         url,
     })
 }
@@ -1035,6 +1193,55 @@ fn headers_size(headers: &HeaderMap) -> usize {
         .iter()
         .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
         .sum()
+}
+fn policy_headers(headers: &HeaderMap) -> Vec<PolicyHeader> {
+    let mut values = headers
+        .iter()
+        .map(|(name, value)| PolicyHeader {
+            name: name.as_str().to_owned(),
+            value_hex: hex(value.as_bytes()),
+        })
+        .collect::<Vec<_>>();
+    // Stable sorting canonicalizes names without losing repeated-value order.
+    values.sort_by(|left, right| left.name.cmp(&right.name));
+    values
+
+fn canonical_headers(headers: &HeaderMap) -> Vec<PolicyHeader> {
+    let mut names: Vec<_> = headers.keys().map(|name| name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut canonical = Vec::new();
+    for name in names {
+        let values = headers.get_all(name);
+        for value in values.iter() {
+            canonical.push(PolicyHeader {
+                name: name.to_owned(),
+                value_hex: hex(value.as_bytes()),
+            });
+        }
+    }
+    canonical
+}
+
+fn exact_request_digest(
+    scheme: &str,
+    authority: &str,
+    method: &str,
+    path_and_query: &str,
+    headers: &[PolicyHeader],
+    body_sha256: &str,
+) -> String {
+    let envelope = json!({
+        "authority": authority,
+        "body_sha256": body_sha256,
+        "headers": headers,
+        "method": method,
+        "path_and_query": path_and_query,
+        "scheme": scheme,
+    });
+    format!("{:x}", Sha256::digest(
+        serde_json::to_vec(&envelope).expect("bounded request envelope serializes")
+    ))
 }
 fn record_headers_hex(headers: &HeaderMap) -> Value {
     json!(
@@ -1097,7 +1304,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.path, "/safe");
+        assert_eq!(parsed.path_and_query, "/safe?sample=1%202");
         assert_eq!(parsed.url.query(), Some("sample=1%202"));
+    }
+
+    #[test]
+    fn exact_digest_binds_forwarded_request_components() {
+        let headers = vec![PolicyHeader {
+            name: "x-validation-mode".into(),
+            value_hex: "73616665".into(),
+        }];
+        let body = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let digest = exact_request_digest(
+            "https", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+        );
+        assert_eq!(
+            digest,
+            "f4deb9e73cdbfc5ccf21217287fddf64d7b57998a9f698b3e869010b5795646a"
+        );
+        for changed in [
+            exact_request_digest(
+                "http", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:8443", "POST", "/validate?case=1", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "PUT", "/validate?case=1", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "POST", "/validate?case=2", &headers, body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "POST", "/validate?case=1", &[], body,
+            ),
+            exact_request_digest(
+                "https", "api.example.com:443", "POST", "/validate?case=1", &headers,
+                &"11".repeat(32),
+            ),
+        ] {
+            assert_ne!(changed, digest);
+        }
+    }
+
+    #[test]
+    fn canonical_headers_sort_names_and_preserve_values() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-zeta", HeaderValue::from_static("first"));
+        headers.append("x-alpha", HeaderValue::from_static("safe"));
+        headers.append("x-zeta", HeaderValue::from_static("second"));
+        assert_eq!(
+            canonical_headers(&headers),
+            vec![
+                PolicyHeader { name: "x-alpha".into(), value_hex: "73616665".into() },
+                PolicyHeader { name: "x-zeta".into(), value_hex: "6669727374".into() },
+                PolicyHeader { name: "x-zeta".into(), value_hex: "7365636f6e64".into() },
+            ]
+        );
     }
 
     #[test]
@@ -1126,6 +1389,10 @@ mod tests {
         for authority in ["localhost:65536", "localhost:", "[::1]:65536", "[::1]:"] {
             assert!(target(authority, 80).is_err(), "{authority}");
         }
+        assert_eq!(
+            target("[2001:0db8:0:0:0:0:0:1]:443", 80).unwrap().host,
+            "2001:db8::1"
+        );
         assert!(target("localhost:abc", 80).is_err());
         assert!(target("user@localhost:80", 80).is_err());
     }
@@ -1138,6 +1405,23 @@ mod tests {
         second.insert("x-observed", HeaderValue::from_bytes(&[0x81]).unwrap());
         assert_eq!(record_headers(&first), record_headers(&second));
         assert_ne!(record_headers_hex(&first), record_headers_hex(&second));
+    }
+
+    #[test]
+    fn policy_headers_bind_raw_values_in_canonical_order() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-z", HeaderValue::from_bytes(&[0x81]).unwrap());
+        headers.append("authorization", HeaderValue::from_static("Bearer test"));
+        assert_eq!(
+            policy_headers(&headers),
+            vec![
+                PolicyHeader {
+                    name: "authorization".into(),
+                    value_hex: "4265617265722074657374".into(),
+                },
+                PolicyHeader { name: "x-z".into(), value_hex: "81".into() },
+            ]
+        );
     }
 
     #[test]

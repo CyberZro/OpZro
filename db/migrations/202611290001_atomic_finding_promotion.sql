@@ -25,6 +25,45 @@ CREATE TABLE finding_evidence_receipts (
         REFERENCES immutable_audit_log (engagement_id, seq_id, record_hash)
 );
 
+CREATE VIEW verified_finding_evidence AS
+SELECT l.engagement_id,
+       l.payload->'payload'->>'finding_id' AS finding_id,
+       l.payload->'payload'->>'evidence_sha256' AS sha256,
+       l.record_hash, l.seq_id AS ledger_seq_id
+FROM immutable_audit_log l
+JOIN findings f
+  ON f.engagement_id = l.engagement_id
+ AND f.id = l.payload->'payload'->>'finding_id'
+WHERE l.payload->>'actor_kind' = 'SYSTEM'
+  AND l.payload->>'actor_id' = 'scoped-proxy'
+  AND l.payload->>'event_type' = 'FINDING_EVIDENCE_LINKED'
+  AND l.payload->'payload'->>'engagement_id' = l.engagement_id::text
+  AND l.payload->'payload'->>'evidence_purpose' = 'FINDING_VALIDATION'
+  AND l.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+  AND (
+      SELECT count(*) FROM immutable_audit_log duplicate
+      WHERE duplicate.record_hash = l.record_hash
+  ) = 1
+  AND (
+      SELECT count(*) FROM immutable_audit_log capture_id
+      WHERE capture_id.engagement_id = l.engagement_id
+        AND capture_id.payload->>'event_id' =
+            l.payload->'payload'->>'capture_event_id'
+  ) = 1
+  AND EXISTS (
+      SELECT 1 FROM immutable_audit_log capture
+      WHERE capture.engagement_id = l.engagement_id
+        AND capture.payload->>'event_id' =
+            l.payload->'payload'->>'capture_event_id'
+        AND capture.seq_id < l.seq_id
+        AND capture.payload->>'actor_kind' = 'SYSTEM'
+        AND capture.payload->>'actor_id' = 'scoped-proxy'
+        AND capture.payload->>'event_type' IN ('PROXY_REQUEST_COMPLETED', 'PROXY_REQUEST_INCOMPLETE')
+        AND capture.payload->'payload'->>'evidence_sha256' =
+            l.payload->'payload'->>'evidence_sha256'
+        AND capture.payload->'payload'->'evidence_acknowledged' = 'true'::jsonb
+  );
+
 CREATE FUNCTION reject_evidence_receipt_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -109,6 +148,11 @@ BEGIN
              WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
                AND receipt.sha256::text = $3 AND receipt.record_hash::text = $4)',
             TG_TABLE_SCHEMA
+             JOIN %I.verified_finding_evidence AS link
+               USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
+             WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
+               AND receipt.sha256::text = $3 AND receipt.record_hash::text = $4)',
+            TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
         ) INTO qualifying_evidence USING NEW.engagement_id, NEW.id,
             promotion->>'evidence_sha256', promotion->>'evidence_record_hash';
         IF NOT qualifying_evidence THEN

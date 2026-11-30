@@ -3,11 +3,12 @@ import hashlib
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from threading import Event
 
 import pytest
 
-from store import ArtifactStore
+from store import ArtifactCapacityExceeded, ArtifactStore, ArtifactTooLarge
 
 
 async def chunks(*parts: bytes) -> AsyncIterator[bytes]:
@@ -73,6 +74,39 @@ def test_partial_and_cancelled_uploads_leave_no_object(tmp_path: Path) -> None:
             await worker
 
     asyncio.run(cancel())
+    assert list(store.objects.iterdir()) == []
+
+
+def test_cumulative_byte_limit_removes_staging_file(tmp_path: Path) -> None:
+    store = ArtifactStore(
+        tmp_path, max_artifact_bytes=5, max_store_bytes=20, min_free_bytes=0,
+    )
+    with pytest.raises(ArtifactTooLarge, match="receiver byte limit"):
+        asyncio.run(store.put(chunks(b"123", b"456")))
+    assert list(store.objects.iterdir()) == []
+
+
+def test_aggregate_quota_preserves_existing_objects(tmp_path: Path) -> None:
+    store = ArtifactStore(
+        tmp_path, max_artifact_bytes=4, max_store_bytes=8, min_free_bytes=0,
+    )
+    first = asyncio.run(store.put(chunks(b"1234")))
+    second = asyncio.run(store.put(chunks(b"5678")))
+    assert first[1] and second[1]
+    with pytest.raises(ArtifactCapacityExceeded, match="quota exceeded"):
+        asyncio.run(store.put(chunks(b"x")))
+    assert sorted(path.read_bytes() for path in store.objects.iterdir()) == [b"1234", b"5678"]
+
+
+def test_free_space_reserve_rejects_before_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ArtifactStore(
+        tmp_path, max_artifact_bytes=4, max_store_bytes=8, min_free_bytes=2,
+    )
+    monkeypatch.setattr("store.shutil.disk_usage", lambda _: SimpleNamespace(free=5))
+    with pytest.raises(ArtifactCapacityExceeded, match="free-space reserve"):
+        asyncio.run(store.put(chunks(b"x")))
     assert list(store.objects.iterdir()) == []
 
 

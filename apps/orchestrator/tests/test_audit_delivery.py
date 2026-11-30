@@ -26,8 +26,10 @@ import main
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, canonical_event
 from ledger import AuditReplayConflict, GENESIS_HASH, hash_record
 from main import create_app
+from roe_helpers import seed_manifest
 
 TOKEN = {"Authorization": "Bearer test-m4"}
+STOP_TOKEN = {"Authorization": "Bearer test-m4-killswitch"}
 
 
 def event(**payload: object) -> AuditEvent:
@@ -60,7 +62,8 @@ def stalled(urls: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(AuditDelivery, "start", lambda self: None)
     monkeypatch.setattr(AuditDelivery, "stop", lambda self: None)
     with TestClient(create_app(database_url=urls[0], redis_url=urls[1],
-                              m4_audit_token="test-m4", audit_outbox_path=str(tmp_path / "outbox.sqlite3"))) as client:
+                              m4_audit_token="test-m4", m4_killswitch_token="test-m4-killswitch",
+                              audit_outbox_path=str(tmp_path / "outbox.sqlite3"))) as client:
         yield client
 
 
@@ -215,6 +218,8 @@ def test_crash_after_append_before_ack_replays_original(stalled: TestClient, url
 def test_restart_drains_durable_queue_and_preserves_signed_chain(urls: tuple[str, str], tmp_path: Path,
                                                                monkeypatch: pytest.MonkeyPatch) -> None:
     eid, key = engagement(urls[0]), uuid4()
+    with psycopg.connect(urls[0]) as db:
+        roe_hash = seed_manifest(db, eid)
     operator = Ed25519PrivateKey.generate()
     path = tmp_path / "restart.sqlite3"
     with monkeypatch.context() as patch:
@@ -226,7 +231,7 @@ def test_restart_drains_durable_queue_and_preserves_signed_chain(urls: tuple[str
             transition = TransitionEvent(
                 event_id=str(uuid4()), engagement_id=str(eid), actor_id="operator", actor_type=ActorType.HUMAN_OPERATOR,
                 from_state=EngagementState.INIT_SCOPING, to_state=EngagementState.ROE_LOCKED,
-                occurred_at=datetime.now(timezone.utc),
+                occurred_at=datetime.now(timezone.utc), roe_manifest_hash=roe_hash,
             )
             transition = transition.model_copy(update={"hitl_signature": Ed25519Signature(
                 signer_id="operator", signature=operator.sign(transition.canonical_envelope()).hex(),
@@ -345,7 +350,7 @@ def test_exhausted_audit_pool_cannot_starve_state_or_killswitch(stalled: TestCli
                 sleep(0.005)
             state = callers.submit(stalled.get, f"{path}/state").result(timeout=1)
             assert state.status_code == 200 and state.json() == {"state": "INIT_SCOPING"}
-            stop = callers.submit(stalled.post, f"{path}/killswitch").result(timeout=1)
+            stop = callers.submit(stalled.post, f"{path}/killswitch", headers=STOP_TOKEN).result(timeout=1)
             assert stop.status_code == 200 and stop.json()["next_state"] == "HALTED_KILLSWITCH"
             assert not waiting_audit.done()
         assert waiting_audit.result(timeout=3).status_code == 202
@@ -390,7 +395,7 @@ def test_audit_saturation_rejects_excess_and_preserves_control_threads(
             assert audit_pool.get_stats().get("requests_waiting", 0) <= 8
             state = callers.submit(stalled.get, f"{path}/state").result(timeout=1)
             assert state.status_code == 200 and state.json() == {"state": "INIT_SCOPING"}
-            stop = callers.submit(stalled.post, f"{path}/killswitch").result(timeout=1)
+            stop = callers.submit(stalled.post, f"{path}/killswitch", headers=STOP_TOKEN).result(timeout=1)
             assert stop.status_code == 200 and stop.json()["next_state"] == "HALTED_KILLSWITCH"
             # All audit connections are still held, so both queue overflow and
             # acquisition timeouts must return accurate 503s before any 202.
