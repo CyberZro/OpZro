@@ -5,6 +5,7 @@ origins, and Redis accounting. Request identifiers never select a network origin
 """
 
 import calendar
+import asyncio
 import hashlib
 import json
 import os
@@ -35,10 +36,106 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from redis import Redis
 from redis.exceptions import RedisError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from settlements import (
     Completion, ConflictingCompletion, SettlementAcknowledgement, SettlementBatch, SettlementResponse,
 )
+
+
+MAX_REQUEST_BODY_BYTES = 128 * 1024
+REQUEST_BODY_TIMEOUT_SECONDS = 10
+
+
+class _RequestBodyTooLarge(Exception):
+    pass
+
+
+class _RequestBodyTimedOut(Exception):
+    pass
+
+
+class RequestBodyLimitMiddleware:
+    """Bound HTTP request bodies before Starlette can accumulate them."""
+
+    def __init__(
+        self, app: ASGIApp, *, max_bytes: int = MAX_REQUEST_BODY_BYTES,
+        timeout_seconds: float = REQUEST_BODY_TIMEOUT_SECONDS,
+    ) -> None:
+        if max_bytes < 1 or timeout_seconds <= 0:
+            raise ValueError("request body limits must be positive")
+        self.app = app
+        self.max_bytes = max_bytes
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _content_length(scope: Scope) -> int | None:
+        values = [
+            value for name, value in scope.get("headers", [])
+            if name.lower() == b"content-length"
+        ]
+        if len(values) != 1:
+            return None
+        try:
+            return int(values[0])
+        except ValueError:
+            # The cumulative counter remains authoritative for absent,
+            # malformed, duplicated, or misleading declarations.
+            return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if (declared := self._content_length(scope)) is not None and declared > self.max_bytes:
+            await JSONResponse(
+                status_code=413, content={"detail": "REQUEST_BODY_TOO_LARGE"},
+            )(scope, receive, send)
+            return
+
+        received = 0
+        complete = False
+        deadline = asyncio.get_running_loop().time() + self.timeout_seconds
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal complete, received
+            if complete:
+                return await receive()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise _RequestBodyTimedOut
+            try:
+                async with asyncio.timeout(remaining):
+                    message = await receive()
+            except TimeoutError:
+                raise _RequestBodyTimedOut from None
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if len(chunk) > self.max_bytes - received:
+                    raise _RequestBodyTooLarge
+                received += len(chunk)
+                complete = not message.get("more_body", False)
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except (_RequestBodyTooLarge, _RequestBodyTimedOut) as exc:
+            if response_started:
+                raise
+            status_code, detail = (
+                (413, "REQUEST_BODY_TOO_LARGE")
+                if isinstance(exc, _RequestBodyTooLarge)
+                else (408, "REQUEST_BODY_TIMEOUT")
+            )
+            await JSONResponse(status_code=status_code, content={"detail": detail})(scope, receive, send)
 
 
 class HttpRequest(BaseModel):
@@ -671,7 +768,9 @@ def check_state(
     if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
         return Decision(reason="INVALID_ENGAGEMENT_ID")
     try:
-        answer = orchestrator.get(f"/engagements/{engagement_id}/state")
+        answer = orchestrator.get(f"/engagements/{engagement_id}/validation-admission")
+        if answer.status_code == 423:
+            return Decision(reason="ACTIVE_VALIDATION_PAUSED")
         answer.raise_for_status()
         strict_json(answer.content)
         state = StateAuthority.model_validate_json(answer.content)
@@ -751,6 +850,7 @@ def create_app(
             yield
 
     app = FastAPI(lifespan=lifespan)
+    app.add_middleware(RequestBodyLimitMiddleware)
 
     @app.exception_handler(StarletteHTTPException)
     async def bad_body(request: Request, exc: StarletteHTTPException) -> Response:
@@ -765,17 +865,17 @@ def create_app(
             return JSONResponse(status_code=422, content={"detail": "INVALID_SETTLEMENT"})
         return JSONResponse(content=Decision(reason="INVALID_REQUEST").model_dump())
 
-    def authenticate_observer(request: Request) -> None:
+    def authenticate_m4(request: Request) -> None:
         token = os.environ.get("M4_AUDIT_TOKEN")
         if not token:
-            raise HTTPException(status_code=503, detail="SETTLEMENT_AUTH_UNAVAILABLE")
+            raise HTTPException(status_code=503, detail="M4_AUTH_UNAVAILABLE")
         supplied = request.headers.getlist("authorization")
         if len(supplied) != 1 or not secrets.compare_digest(
             supplied[0].encode("utf-8"), ("Bearer " + token).encode("utf-8"),
         ):
             raise HTTPException(status_code=401, detail="UNAUTHORIZED")
 
-    @app.post("/settlements", dependencies=[Depends(authenticate_observer), Depends(validate_wire)])
+    @app.post("/settlements", dependencies=[Depends(authenticate_m4), Depends(validate_wire)])
     def settle(batch: SettlementBatch, request: Request) -> SettlementResponse:
         store: AccountStore = request.app.state.accounting
         try:
@@ -803,6 +903,11 @@ def create_app(
                 "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
             },
         }}},
+        dependencies=[Depends(authenticate_m4), Depends(validate_wire)],
+        responses={200: {"headers": {"X-Policy-Reservation": {
+            "description": "Accounting receipt returned for an allowed evaluation.",
+            "schema": {"type": "string", "format": "uuid"},
+        }}}},
     )
     def evaluate(evaluation: Evaluation, request: Request, response: Response) -> Decision:
         """Evaluate one request and reserve capacity on allow.

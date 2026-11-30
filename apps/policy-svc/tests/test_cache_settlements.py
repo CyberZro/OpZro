@@ -20,6 +20,9 @@ import main
 from main import Decision, DecisionCache, Evaluation, HttpRequest, create_app
 from settlements import Completion, ConflictingCompletion, SettlementBatch
 from test_evaluate import HEADER, NOW, Sandbox, decision, envelope, opa_url, ready, sandbox
+from test_evaluate import (
+    HEADER, M4_AUTHORIZATION, NOW, Sandbox, decision, envelope, opa_url, sandbox,
+)
 
 
 def admit(sandbox: Sandbox, engagement: str, count: int) -> list[str]:
@@ -104,7 +107,7 @@ def test_settlement_endpoint_auth_strictness_and_durable_ack(sandbox: Sandbox, m
     wire_completions: list[dict[str, object]] = [{"reservation_id": receipt, "status_code": 503}]
     payload: dict[str, object] = {"engagement_id": engagement, "completions": wire_completions}
     headers = {"authorization": "Bearer test-only-observer-secret"}
-    with sandbox.service() as client:
+    with sandbox.service(authenticated=False) as client:
         assert client.post("/settlements", json=payload).status_code == 401
         assert client.post("/settlements", json=payload, headers={"authorization": "Bearer wrong"}).status_code == 401
         for duplicate_headers in (
@@ -202,6 +205,11 @@ def test_cached_manifest_cannot_widen_nanosecond_window(sandbox: Sandbox) -> Non
                      redis_url=sandbox.redis_url, clock=lambda: now,
                      transport=httpx.MockTransport(ready))
     with TestClient(app) as client:
+                     transport=httpx.MockTransport(lambda _: httpx.Response(
+                         200, json={"state": "CONTROLLED_VALIDATION"},
+                         headers={"X-Killswitch-Epoch": "0"},
+                     )))
+    with TestClient(app, headers=M4_AUTHORIZATION) as client:
         accepted = client.post("/evaluate", json=envelope(digest))
         decision(accepted, True)
         assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
@@ -621,7 +629,7 @@ def test_authority_pool_bounds_jobs_and_releases_slots() -> None:
     with ThreadPoolExecutor(max_workers=4) as executor, ThreadPoolExecutor(max_workers=6) as requests:
         authority = main.AuthorityChecks(executor, workers=2)
 
-        def check() -> Decision | None:
+        def check() -> Decision | int | None:
             with authority.pending(state) as future:
                 return future.result()
 
@@ -714,7 +722,7 @@ def test_slow_authority_join_preserves_fresh_opa_window(
     monkeypatch.setattr(main, "check_rules", rules)
     app = create_app(manifest_dir=sandbox.directory, orchestrator_url="http://m2.invalid", opa_url=sandbox.opa,
                      redis_url=sandbox.redis_url, clock=lambda: now, transport=httpx.MockTransport(state))
-    with TestClient(app) as client:
+    with TestClient(app, headers=M4_AUTHORIZATION) as client:
         response = client.post("/evaluate", json=envelope(digest))
         decision(response, expected)
         assert response.json()["reason"] == reason

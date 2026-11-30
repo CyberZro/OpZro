@@ -13,6 +13,7 @@ pub struct PolicyClient {
     orchestrator: Url,
     policy: Url,
     audit_authorization: Option<reqwest::header::HeaderValue>,
+    killswitch_authorization: Option<reqwest::header::HeaderValue>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,6 +186,7 @@ impl PolicyClient {
             orchestrator,
             policy,
             audit_authorization: None,
+            killswitch_authorization: None,
         })
     }
 
@@ -196,6 +198,17 @@ impl PolicyClient {
             .map_err(|_| "invalid M4 audit credential")?;
         authorization.set_sensitive(true);
         self.audit_authorization = Some(authorization);
+        Ok(self)
+    }
+
+    pub fn with_killswitch_token(mut self, token: &str) -> Result<Self, &'static str> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid M4 killswitch credential");
+        }
+        let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "invalid M4 killswitch credential")?;
+        authorization.set_sensitive(true);
+        self.killswitch_authorization = Some(authorization);
         Ok(self)
     }
 
@@ -213,7 +226,7 @@ impl PolicyClient {
     }
 
     /// A matching 202 proves M2's durable outbox accepted this exact immutable
-    /// event. Existing opaque rejection callers keep synchronous ledger proof.
+    /// event for idempotent background delivery to the ledger.
     pub async fn audit_event_durable(
         &self,
         engagement_id: Uuid,
@@ -395,7 +408,7 @@ impl PolicyClient {
             reason: String,
         }
         let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/state"));
+        url.set_path(&format!("/engagements/{id}/validation-admission"));
         let response = self
             .http
             .get(url)
@@ -404,6 +417,7 @@ impl PolicyClient {
             .map_err(|_| StateError::Unavailable)?;
         match response.status() {
             StatusCode::OK => (),
+            StatusCode::LOCKED => return Err(StateError::PreconditionFailed),
             StatusCode::NOT_FOUND => {
                 return match read_json::<Missing>(response).await {
                     Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
@@ -434,6 +448,10 @@ impl PolicyClient {
     /// Read the durable M2 state together with its halt/reset ledger epoch.
     /// Missing, duplicated, or malformed epoch metadata cannot authorize egress.
     pub async fn control_state(&self, id: Uuid) -> Result<ControlState, StateError> {
+        self.read_control(id, "state").await
+    }
+
+    async fn read_control(&self, id: Uuid, resource: &str) -> Result<ControlState, StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StateResponse {
@@ -441,13 +459,16 @@ impl PolicyClient {
             approval: Option<PlanBinding>,
         }
         let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/state"));
+        url.set_path(&format!("/engagements/{id}/{resource}"));
         let response = self
             .http
             .get(url)
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
+        if response.status() == StatusCode::LOCKED {
+            return Err(StateError::PreconditionFailed);
+        }
         if response.status() != StatusCode::OK {
             return Err(StateError::Unavailable);
         }
@@ -508,6 +529,9 @@ impl PolicyClient {
             && control.killswitch_epoch == expected.killswitch_epoch
             && control.approval.as_ref() == Some(&expected.plan)
         {
+    pub async fn check_epoch(&self, id: Uuid, expected: u64) -> Result<(), StateError> {
+        let control = self.read_control(id, "validation-admission").await?;
+        if control.state == "CONTROLLED_VALIDATION" && control.killswitch_epoch == expected {
             Ok(())
         } else {
             Err(StateError::PreconditionFailed)
@@ -526,11 +550,16 @@ impl PolicyClient {
             _ledger_hash: Option<String>,
             notification_published: bool,
         }
+        let authorization = self
+            .killswitch_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
         let mut url = self.orchestrator.clone();
         url.set_path(&format!("/engagements/{id}/killswitch"));
         let response = self
             .http
             .post(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
@@ -569,11 +598,16 @@ impl PolicyClient {
             allow: bool,
             reason: String,
         }
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(EvaluationError::Unavailable)?;
         let mut evaluate_url = self.policy.clone();
         evaluate_url.set_path("/evaluate");
         let response = self
             .http
             .post(evaluate_url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .json(&Evaluation {
                 manifest_hash: &manifest.digest,
                 approved_plan_id: plan.id,

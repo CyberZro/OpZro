@@ -113,6 +113,9 @@ struct Observed {
     killswitch_epoch: u64,
     halt_after_reservation: bool,
     stop_sender: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
+    hold_evidence: bool,
+    evidence_started: bool,
+    evidence_release: Arc<tokio::sync::Notify>,
     stall_origin: bool,
     origin_closed: bool,
 }
@@ -126,10 +129,11 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let mut stream = BufReader::new(socket);
             let wire = read_wire(&mut stream).await;
             let mut headers = Vec::new();
+            let mut evidence_release = None;
             let (status, body) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
-                    "state" if wire.line.contains("/state ") => {
+                    "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
                         headers.push((
                             "X-Killswitch-Epoch",
                             state.killswitch_epoch.to_string(),
@@ -174,6 +178,13 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                             evaluation["approved_plan_hash"].as_str().unwrap().to_owned(),
                         ));
                         state.evaluations.push(evaluation);
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some("Bearer forwarding-fixture")
+                        );
+                        state
+                            .evaluations
+                            .push(serde_json::from_slice(&wire.body).unwrap());
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
                         let active = state.receipts.len();
@@ -192,11 +203,18 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     "evidence" => {
                         assert_eq!(wire.line, "PUT /artifacts HTTP/1.1");
                         state.artifacts.push(wire.body);
+                        if state.hold_evidence {
+                            state.evidence_started = true;
+                            evidence_release = Some(state.evidence_release.clone());
+                        }
                         (state.evidence_status.unwrap_or(201), Vec::new())
                     }
                     _ => unreachable!(),
                 }
             };
+            if let Some(release) = evidence_release {
+                release.notified().await;
+            }
             reply(stream.get_mut(), status, &headers, &body).await;
         });
     }
@@ -428,6 +446,10 @@ impl Fixture {
         let mut child = Command::new(env!("CARGO_BIN_EXE_scoped-proxy"))
             .env("SCOPED_PROXY_LISTEN", "127.0.0.1:0")
             .env("SCOPED_PROXY_WORKSPACE_DIR", &root)
+            .env(
+                "SCOPED_PROXY_REJECTION_OUTBOX_DIR",
+                root.join(".rejection-outbox"),
+            )
             .env("ORCHESTRATOR_URL", format!("http://{}", addresses["state"]))
             .env("POLICY_URL", format!("http://{}", addresses["policy"]))
             .env("EVIDENCE_URL", format!("http://{}", addresses["evidence"]))
@@ -437,8 +459,10 @@ impl Fixture {
                 "SCOPED_PROXY_CLIENT_PUBLIC_KEYS",
                 proxy_auth::bindings(&[(ID, proxy_auth::CLIENT_SEED)]),
             )
+            .env("M4_KILLSWITCH_TOKEN", "forwarding-stop-fixture")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_ORIGIN_CA_FILE")
+            .env_remove("SCOPED_PROXY_OUTBOX_DIR")
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -743,12 +767,29 @@ async fn evidence_or_audit_failure_with_final_origin_status_still_settles_exactl
 }
 
 #[tokio::test]
+async fn legacy_5xx_blocks_new_admission_while_evidence_is_pending() {
+    timeout(LIMIT, async {
+        let fixture = Fixture::start(None, false).await;
+        {
+            let mut state = fixture.seen.lock().unwrap();
+            state.origin_status = Some(503);
+            state.hold_evidence = true;
+        }
+        let proxy = fixture.proxy;
+        let origin = fixture.origin;
+        let first = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(proxy).await.unwrap();
+            stream.write_all(format!("GET http://{origin}/first HTTP/1.1\r\nHost: {origin}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            read_wire(&mut BufReader::new(stream)).await
+        });
+        loop {
+            if fixture.seen.lock().unwrap().evidence_started {
 async fn committed_halt_after_policy_allow_cancels_before_origin_connection() {
     timeout(LIMIT, async {
         let fixture = Fixture::start(None, false).await;
         fixture.seen.lock().unwrap().halt_after_reservation = true;
         let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
-        stream.write_all(format!("GET http://{}/halt-race HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",fixture.origin,fixture.origin).as_bytes()).await.unwrap();
+        stream.write_all(format!("GET http://{}/halt-race HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",fixture.origin,fixture.origin,proxy_auth::header(ID)).as_bytes()).await.unwrap();
         let response = read_wire(&mut BufReader::new(stream)).await;
         assert!(response.line.contains("412"), "{response:?}");
         loop {
@@ -757,6 +798,49 @@ async fn committed_halt_after_policy_allow_cancels_before_origin_connection() {
             }
             tokio::task::yield_now().await;
         }
+
+        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+        stream.write_all(format!("GET http://{}/second HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",fixture.origin,fixture.origin).as_bytes()).await.unwrap();
+        let denied = read_wire(&mut BufReader::new(stream)).await;
+        assert!(denied.line.contains("503"), "{denied:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&denied.body).unwrap()["reason"],
+            "POLICY_COMPLETION_UNAVAILABLE"
+        );
+        {
+            let state = fixture.seen.lock().unwrap();
+            assert_eq!(state.evaluations.len(), 1);
+            assert_eq!(state.origin_connections, 1);
+            assert_eq!(state.completions, 0);
+        }
+
+        let release = {
+            let mut state = fixture.seen.lock().unwrap();
+            state.hold_evidence = false;
+            state.evidence_release.clone()
+        };
+        release.notify_one();
+        let response = first.await.unwrap();
+        assert!(response.line.contains("503"), "{response:?}");
+        assert_eq!(response.body, b"origin-response");
+
+        {
+            let mut state = fixture.seen.lock().unwrap();
+            assert_eq!(state.completions, 1);
+            assert_eq!(state.bucket["errors_5xx"], 1);
+            state.origin_status = Some(200);
+        }
+        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+        stream.write_all(format!("GET http://{}/resumed HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",fixture.origin,fixture.origin).as_bytes()).await.unwrap();
+        let resumed = read_wire(&mut BufReader::new(stream)).await;
+        assert!(resumed.line.contains("200"), "{resumed:?}");
+        assert_eq!(resumed.body, b"origin-response");
+        let state = fixture.seen.lock().unwrap();
+        assert_eq!(state.evaluations.len(), 2);
+        assert_eq!(state.origin_connections, 2);
+        assert_eq!(state.completions, 2);
+        assert_eq!(state.bucket["errors_5xx"], 1);
+        assert!(state.receipts.is_empty());
         let state = fixture.seen.lock().unwrap();
         assert_eq!(state.origin_connections, 0, "durable halt reached the origin");
         assert!(state.receipts.is_empty(), "cancelled reservation retained a worker");
@@ -792,5 +876,73 @@ async fn killswitch_interrupts_a_waiting_origin_and_closes_its_socket() {
         let state = fixture.seen.lock().unwrap();
         assert_eq!(state.completions, 0, "no final origin status was received");
         assert_eq!(state.receipts.len(), 1);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_5xx_blocks_new_admission_while_evidence_is_pending() {
+    timeout(LIMIT, async {
+        let fixture = Fixture::start(None, false).await;
+        {
+            let mut state = fixture.seen.lock().unwrap();
+            state.origin_status = Some(503);
+            state.hold_evidence = true;
+        }
+        let proxy = fixture.proxy;
+        let origin = fixture.origin;
+        let first = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(proxy).await.unwrap();
+            stream.write_all(format!("GET http://{origin}/first HTTP/1.1\r\nHost: {origin}\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",proxy_auth::header(ID)).as_bytes()).await.unwrap();
+            read_wire(&mut BufReader::new(stream)).await
+        });
+        loop {
+            if fixture.seen.lock().unwrap().evidence_started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+        stream.write_all(format!("GET http://{}/second HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",fixture.origin,fixture.origin,proxy_auth::header(ID)).as_bytes()).await.unwrap();
+        let denied = read_wire(&mut BufReader::new(stream)).await;
+        assert!(denied.line.contains("503"), "{denied:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&denied.body).unwrap()["reason"],
+            "POLICY_COMPLETION_UNAVAILABLE"
+        );
+        {
+            let state = fixture.seen.lock().unwrap();
+            assert_eq!(state.evaluations.len(), 1);
+            assert_eq!(state.origin_connections, 1);
+            assert_eq!(state.completions, 0);
+        }
+
+        let release = {
+            let mut state = fixture.seen.lock().unwrap();
+            state.hold_evidence = false;
+            state.evidence_release.clone()
+        };
+        release.notify_one();
+        let response = first.await.unwrap();
+        assert!(response.line.contains("503"), "{response:?}");
+        assert_eq!(response.body, b"origin-response");
+
+        {
+            let mut state = fixture.seen.lock().unwrap();
+            assert_eq!(state.completions, 1);
+            assert_eq!(state.bucket["errors_5xx"], 1);
+            state.origin_status = Some(200);
+        }
+        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+        stream.write_all(format!("GET http://{}/resumed HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",fixture.origin,fixture.origin,proxy_auth::header(ID)).as_bytes()).await.unwrap();
+        let resumed = read_wire(&mut BufReader::new(stream)).await;
+        assert!(resumed.line.contains("200"), "{resumed:?}");
+        assert_eq!(resumed.body, b"origin-response");
+        let state = fixture.seen.lock().unwrap();
+        assert_eq!(state.evaluations.len(), 2);
+        assert_eq!(state.origin_connections, 2);
+        assert_eq!(state.completions, 2);
+        assert_eq!(state.bucket["errors_5xx"], 1);
+        assert!(state.receipts.is_empty());
     }).await.unwrap();
 }

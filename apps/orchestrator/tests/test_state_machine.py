@@ -267,16 +267,17 @@ def test_all_running_nonstop_handoffs(
             else (None, None)
         )
         event = transition_request(
-            engagement, source, destination,
-            key if destination in {
-                EngagementState.ROE_LOCKED, EngagementState.CONTROLLED_VALIDATION,
-                EngagementState.COMPLETED_ARCHIVED,
-            } else None, plan_id=plan_id, plan_hash=plan_hash,
+            engagement, source, destination, key, plan_id=plan_id, plan_hash=plan_hash,
         )
         if source == EngagementState.EVIDENCE_VERIFICATION:
-            history = event.model_copy(update={
+            unsigned_history = event.model_copy(update={
                 "event_id": str(uuid4()), "from_state": EngagementState.CONTROLLED_VALIDATION, "to_state": source,
+                "hitl_signature": None,
             })
+            history = unsigned_history.model_copy(update={"hitl_signature": Ed25519Signature(
+                signer_id=unsigned_history.actor_id,
+                signature=key.sign(unsigned_history.canonical_envelope()).hex(),
+            )})
             events.append(history)
             previous = hash_record(GENESIS_HASH, history)
             connection.execute(
@@ -313,7 +314,7 @@ def test_all_running_nonstop_handoffs(
             assert read_ledger(reader, engagement, 0) == records
 
 
-def test_remediation_preserves_and_checks_optional_signature(urls: tuple[str, str]) -> None:
+def test_remediation_requires_and_checks_human_signature(urls: tuple[str, str]) -> None:
     database, redis = urls
     engagement = uuid4()
     source = EngagementState.EVIDENCE_VERIFICATION
@@ -333,6 +334,9 @@ def test_remediation_preserves_and_checks_optional_signature(urls: tuple[str, st
     with TestClient(app) as client, psycopg.connect(database, autocommit=True) as reader:
         payload = signed.model_dump(mode="json")
         path = f"/engagements/{engagement}/transition"
+        unsigned = client.post(path, json=event.model_dump(mode="json"))
+        assert unsigned.status_code == 403 and unsigned.json()["reason"] == "HUMAN_SIGNATURE_REQUIRED"
+        assert get_state(reader, engagement) == source and not read_ledger(reader, engagement, 0)
         denied = client.post(path, json={**payload, "event_id": str(uuid4())})
         assert denied.status_code == 403 and denied.json()["reason"] == "INVALID_SIGNATURE"
         assert get_state(reader, engagement) == source and not read_ledger(reader, engagement, 0)
@@ -360,22 +364,27 @@ def test_human_gate_is_denied_without_writes(
     signed = transition_request(engagement, source, destination, key)
     app = create_app(database_url=database, redis_url=redis,
                      trusted_public_keys={signed.actor_id: key.public_key()})
-    invalid = [
+    invalid_humans = [
         signed.model_copy(update={"hitl_signature": None}),
         signed.model_copy(update={"event_id": str(uuid4())}),
     ]
+    invalid_services: list[TransitionEvent] = []
     for actor_type in (ActorType.AI_AGENT, ActorType.SYSTEM):
         # These envelopes have valid trusted-key signatures, but non-human actors.
         nonhuman = transition_request(engagement, source, destination, key, actor_type)
         assert nonhuman.hitl_signature is not None
         key.public_key().verify(bytes.fromhex(nonhuman.hitl_signature.signature), nonhuman.canonical_envelope())
-        invalid.append(nonhuman)
+        invalid_services.append(nonhuman)
     with TestClient(app) as client:
         assert_journal(client, database, engagement, source, [])
-        for event in invalid:
+        for event in invalid_humans:
             response = client.post(f"/engagements/{engagement}/transition", json=event.model_dump(mode="json"))
             assert response.status_code == 403, response.text
             assert response.json()["reason"] == "HUMAN_SIGNATURE_REQUIRED"
+            assert_journal(client, database, engagement, source, [])
+        for event in invalid_services:
+            response = client.post(f"/engagements/{engagement}/transition", json=event.model_dump(mode="json"))
+            assert response.status_code == 401, response.text
             assert_journal(client, database, engagement, source, [])
 
 
@@ -557,6 +566,7 @@ def test_different_legal_transitions_race_from_existing_tail(urls: tuple[str, st
     database, redis = urls
     engagement = uuid4()
     source = EngagementState.DISCOVERY_PASSIVE
+    key = Ed25519PrivateKey.generate()
     history = transition_request(engagement, EngagementState.ROE_LOCKED, source)
     previous = hash_record(GENESIS_HASH, history)
     with psycopg.connect(database) as db:
@@ -566,13 +576,16 @@ def test_different_legal_transitions_race_from_existing_tail(urls: tuple[str, st
                VALUES (%s::jsonb, %s, %s)""", (history.model_dump_json(), GENESIS_HASH, previous),
         )
     events = [
-        transition_request(engagement, source, EngagementState.ANALYTICAL_TRIAGE),
-        transition_request(engagement, source, EngagementState.REMEDIATION_SYNTHESIS),
+        transition_request(engagement, source, EngagementState.ANALYTICAL_TRIAGE, key),
+        transition_request(engagement, source, EngagementState.REMEDIATION_SYNTHESIS, key),
     ]
     assert events[0].to_state != events[1].to_state
-    app = create_app(database_url=database, redis_url=redis, trusted_public_keys={})
+    app = create_app(
+        database_url=database, redis_url=redis,
+        trusted_public_keys={events[0].actor_id: key.public_key()},
+    )
     with TestClient(app) as client:
-        before = assert_journal(client, database, engagement, source, [history])
+        before = assert_journal(client, database, engagement, source, [history], key)
         ready = Barrier(2, timeout=10)
 
         def post(event: TransitionEvent) -> httpx.Response:
@@ -589,7 +602,7 @@ def test_different_legal_transitions_race_from_existing_tail(urls: tuple[str, st
         loser, rejected = next((event, response) for event, response in zip(events, responses, strict=True)
                                if response.status_code == 409)
         assert rejected.json()["reason"] == "STATE_MISMATCH"
-        records = assert_journal(client, database, engagement, winner.to_state, [history, winner])
+        records = assert_journal(client, database, engagement, winner.to_state, [history, winner], key)
         assert records[:-1] == before
         assert records[-1].prev_record_hash == previous
         assert records[-1].event != loser
@@ -605,11 +618,15 @@ def test_manual_reset_requires_signed_human_and_extends_real_stop(urls: tuple[st
         db.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
     key = Ed25519PrivateKey.generate()
     app = create_app(database_url=database, redis_url=redis,
-                     trusted_public_keys={"scope-reviewer": key.public_key()})
+                     trusted_public_keys={"scope-reviewer": key.public_key()},
+                     operator_killswitch_token="test-operator-killswitch")
     with TestClient(app) as client:
         locked = transition_request(engagement, EngagementState.INIT_SCOPING, EngagementState.ROE_LOCKED, key)
         assert client.post(f"/engagements/{engagement}/transition", json=locked.model_dump(mode="json")).status_code == 200
-        stopped = client.post(f"/engagements/{engagement}/killswitch")
+        stopped = client.post(
+            f"/engagements/{engagement}/killswitch",
+            headers={"Authorization": "Bearer test-operator-killswitch"},
+        )
         assert stopped.status_code == 200, stopped.text
         with psycopg.connect(database) as reader:
             prior, stop = read_ledger(reader, engagement, 0)
@@ -623,15 +640,22 @@ def test_manual_reset_requires_signed_human_and_extends_real_stop(urls: tuple[st
         events = [locked, stop.event]
         before = assert_journal(client, database, engagement, EngagementState.HALTED_KILLSWITCH, events, key)
         reset = transition_request(engagement, EngagementState.HALTED_KILLSWITCH, EngagementState.ROE_LOCKED, key)
-        for invalid in (
+        invalid_humans = (
             reset.model_copy(update={"hitl_signature": None}),
             reset.model_copy(update={"event_id": str(uuid4())}),
+        )
+        invalid_services = (
             transition_request(engagement, reset.from_state, reset.to_state, key, ActorType.AI_AGENT),
             transition_request(engagement, reset.from_state, reset.to_state, key, ActorType.SYSTEM),
-        ):
+        )
+        for invalid in invalid_humans:
             denied = client.post(f"/engagements/{engagement}/transition", json=invalid.model_dump(mode="json"))
             assert denied.status_code == 403, denied.text
             assert denied.json()["reason"] == "HUMAN_SIGNATURE_REQUIRED"
+            assert assert_journal(client, database, engagement, reset.from_state, events, key) == before
+        for invalid in invalid_services:
+            denied = client.post(f"/engagements/{engagement}/transition", json=invalid.model_dump(mode="json"))
+            assert denied.status_code == 401, denied.text
             assert assert_journal(client, database, engagement, reset.from_state, events, key) == before
         response = client.post(f"/engagements/{engagement}/transition", json=reset.model_dump(mode="json"))
         assert response.status_code == 200, response.text

@@ -1,4 +1,4 @@
-"""Exercise the report's chain reads against the unchanged MS0 schema."""
+"""Exercise the report's chain reads against the guarded finding schema."""
 
 import json
 import os
@@ -56,8 +56,8 @@ def seed_graph(conn: psycopg.Connection, owner: UUID, finding_prefix: str = "") 
         assert edge.proven_by_finding is not None
         finding_id = finding_prefix + edge.proven_by_finding
         conn.execute(
-            """INSERT INTO findings (engagement_id, id, title, confidence_score, status)
-               VALUES (%s, %s, %s, 1.0, 'CONFIRMED') ON CONFLICT DO NOTHING""",
+            """INSERT INTO findings (engagement_id, id, title, confidence_score)
+               VALUES (%s, %s, %s, 1.0) ON CONFLICT DO NOTHING""",
             (owner, finding_id, f"Recorded finding {finding_id}"),
         )
         conn.execute(

@@ -176,7 +176,7 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body, drop_ack, hold) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
-                    "state" if wire.line.contains("/state ") => {
+                    "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
                         headers.push(("X-Killswitch-Epoch", "0".into()));
                         (
                             200,
@@ -252,6 +252,10 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     "policy" => {
                         assert_eq!(wire.line, "POST /evaluate HTTP/1.1");
                         let evaluation: Value = serde_json::from_slice(&wire.body).unwrap();
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some(b"Bearer delivery-fixture".as_slice())
+                        );
                         state.evaluations += 1;
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
@@ -534,6 +538,7 @@ impl Fixture {
                 "SCOPED_PROXY_CLIENT_PUBLIC_KEYS",
                 proxy_auth::bindings(&[(ID, proxy_auth::CLIENT_SEED)]),
             )
+            .env("M4_KILLSWITCH_TOKEN", "delivery-stop-fixture")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SCOPED_PROXY_ORIGIN_CA_FILE")
             .stdout(Stdio::piped())

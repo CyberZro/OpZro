@@ -193,6 +193,7 @@ pub struct Transport {
     redis: redis::Client,
     evidence: Option<EvidenceClient>,
     outbox: Option<Outbox>,
+    rejection_outbox: Option<Outbox>,
     workspaces: Arc<HashMap<Uuid, Workspace>>,
     root: Option<PathBuf>,
     tls_sessions: Arc<tokio::sync::Semaphore>,
@@ -297,6 +298,11 @@ impl Transport {
             }
         }
         let outbox = Outbox::from_environment()?;
+        let rejection_outbox = if let Some(outbox) = &outbox {
+            Some(outbox.clone())
+        } else {
+            Outbox::from_environment_variable("SCOPED_PROXY_REJECTION_OUTBOX_DIR")?
+        };
         if let Some(outbox) = &outbox {
             outbox.start(
                 evidence.clone().ok_or("outbox requires evidence service")?,
@@ -306,6 +312,14 @@ impl Transport {
                     .map(|(id, workspace)| (*id, workspace.accounting.clone()))
                     .collect(),
             );
+        } else if let Some(outbox) = &rejection_outbox {
+            outbox.start(
+                evidence
+                    .clone()
+                    .ok_or("rejection outbox requires evidence service")?,
+                policy.clone(),
+                HashMap::new(),
+            );
         }
         Ok(Self {
             policy,
@@ -313,6 +327,7 @@ impl Transport {
             redis,
             evidence,
             outbox,
+            rejection_outbox,
             workspaces: Arc::new(workspaces),
             root,
             tls_sessions: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -354,8 +369,8 @@ impl Transport {
     pub fn provisioned(&self, id: Uuid) -> bool {
         self.workspaces.contains_key(&id) && self.evidence.is_some()
     }
-    pub fn evidence(&self) -> Option<&EvidenceClient> {
-        self.evidence.as_ref()
+    pub fn rejection_outbox(&self) -> Option<&Outbox> {
+        self.rejection_outbox.as_ref()
     }
     pub fn engagements(&self) -> Vec<Uuid> {
         self.workspaces.keys().copied().collect()
@@ -524,6 +539,12 @@ impl Transport {
             },
         };
         Timing::record(&timing, "admission_lock", phase_started);
+        if self.breaker.settlement_pending(id) {
+            return deny(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "POLICY_COMPLETION_UNAVAILABLE",
+            );
+        }
         if self
             .outbox
             .as_ref()
@@ -716,6 +737,14 @@ impl Transport {
                 workspace.manifest.breaker_threshold(),
                 &self.policy,
             );
+        } else {
+            self.breaker.observe_unsettled_final_status(
+                id,
+                reservation,
+                status.as_u16(),
+                workspace.manifest.breaker_threshold(),
+                &self.policy,
+            );
         }
         let mut response_headers = origin.headers().clone();
         let phase_started = Instant::now();
@@ -812,14 +841,7 @@ impl Transport {
         let phase_started = Instant::now();
         let settled = self
             .breaker
-            .settle(
-                &self.redis,
-                &self.policy,
-                id,
-                reservation,
-                status.as_u16(),
-                workspace.manifest.breaker_threshold(),
-            )
+            .settle(&self.redis, id, reservation, status.as_u16())
             .await
             .is_ok();
         Timing::record(&timing, "settle", phase_started);

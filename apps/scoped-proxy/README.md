@@ -2,7 +2,7 @@
 
 Run the proxy on the trusted service network. Its operator-provisioned inputs are
 `ORCHESTRATOR_URL`, `POLICY_URL`, `EVIDENCE_URL`, `REDIS_URL`, `M4_AUDIT_TOKEN`,
-`SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
+`M4_KILLSWITCH_TOKEN`, `SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
 `SCOPED_PROXY_LISTEN` defaults to `127.0.0.1:8080`. Admission stays closed until
 the Redis killswitch subscription is acknowledged. Each plaintext request and
 CONNECT supplies exactly one `X-Security-Assessment-ID` and one short-lived
@@ -24,6 +24,7 @@ invalid signatures receive `407 PROXY_AUTHENTICATION_REQUIRED` before any M2,
 M3, M7, workspace CA, or origin operation. Proxy credentials are removed before
 origin forwarding and evidence capture; the canonical assessment header remains
 in both as required by the attribution invariant.
+The dedicated M4 emergency-stop credential must be distinct from its audit credential.
 
 Provision a directory named with the canonical engagement UUID under
 `SCOPED_PROXY_WORKSPACE_DIR`:
@@ -44,7 +45,10 @@ The registry owner verifies RoE authorization before provisioning, following
 M3's existing registry contract. Provision M3 accounting once through
 `AccountStore.initialize`. The proxy loads manifests and origin roots at startup;
 restart it after changing those files. M3 still checks its current registry and
-engagement state on every admission. A missing or invalid workspace fails closed.
+engagement state on every admission. M4 authenticates each admission and
+settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
+never sent as an unauthenticated policy request. A missing or invalid workspace
+fails closed.
 
 For active validation, M4 resolves M2's current hash-bound plan after the request
 body is bounded. It canonicalizes the actual scheme, normalized authority with
@@ -104,6 +108,16 @@ M7 delivery and M2's authenticated, idempotent asynchronous audit acceptance run
 in the background, with stable event IDs and artifact digests across retries.
 Promotion still waits for actual evidence and ledger linkage.
 
+Opaque CONNECT rejections always require this durable mode. Pre-200 denials are
+fsynced before the 403 response, and post-200 classification reserves capacity
+before acknowledgement and fsyncs the diagnostic, reason, bounded prefix,
+artifact, and digest before closing. M7 and M2 acknowledgements are retained
+independently so either outage replays only its unfinished delivery. Without a
+healthy outbox, CONNECT fails closed with `OUTBOX_UNAVAILABLE`. When ordinary
+requests use synchronous compatibility mode, configure the same implementation
+for CONNECT with `SCOPED_PROXY_REJECTION_OUTBOX_DIR`; the primary
+`SCOPED_PROXY_OUTBOX_DIR` is reused when present.
+
 Startup validates existing records and replays delivery without repeating any
 target request. An unfinished intent becomes incomplete evidence; its reservation
 is retained and the engagement stays blocked for operator reconciliation.
@@ -152,8 +166,9 @@ handoffs rather than relying on volatile delivery bookkeeping.
 
 Enable `ORCHESTRATOR_AUDIT_OUTBOX` in M2 and the same trusted M4 observer credential
 in M3. Both delivery queues must use persistent storage; M2's participating
-processes share one outbox domain. Legacy synchronous mode remains available
-when the M4 outbox variable is unset.
+processes share one outbox domain. Legacy synchronous mode for ordinary proxy
+requests remains available when the M4 outbox variable is unset; CONNECT does
+not enter that compatibility path and still requires its rejection outbox.
 
 ## Verification
 

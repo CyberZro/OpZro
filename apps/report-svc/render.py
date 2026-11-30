@@ -137,12 +137,12 @@ def _narratives(chains: Sequence[ReportChain], operator_text: Sequence[str]) -> 
     for chain in sorted(chains, key=lambda record: record.id):
         if not chain.hops:
             raise ValueError("Narrative chains require at least one hop")
+        if any(hop.finding.status != "CONFIRMED" for hop in chain.hops):
+            raise ValueError("Narrative chains require CONFIRMED findings")
         if chain.operator_override is not None:
             blocks.extend((Paragraph(f"OPERATOR_PROVIDED · Narrative override for {chain.id}", "subheading"),
                            Paragraph(chain.operator_override)))
         blocks.append(Paragraph(f"CHAIN_DERIVED · {chain.id}", "subheading"))
-        if any(hop.finding.status != "CONFIRMED" for hop in chain.hops):
-            blocks.append(Paragraph("Path includes findings without CONFIRMED disposition."))
         for number, hop in enumerate(chain.hops, 1):
             finding = hop.finding
             position = "Entry point and hop 1" if number == 1 else f"Hop {number}"
