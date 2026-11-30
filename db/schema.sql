@@ -338,6 +338,9 @@ BEGIN
     IF NEW.status <> 'HYPOTHESIS' THEN
         EXECUTE format(
             'SELECT EXISTS (SELECT 1 FROM %I.finding_evidence_receipts AS receipt
+             WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
+               AND receipt.sha256::text = $3 AND receipt.record_hash::text = $4)',
+            TG_TABLE_SCHEMA
              JOIN %I.verified_finding_evidence AS link
                USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
              WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2

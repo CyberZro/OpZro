@@ -64,6 +64,7 @@ def link_receipt(
         f"/engagements/{engagement_id}/audit-events",
         json={
             "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
+            "event_type": "EVIDENCE_FIXTURE", "payload": {"synthetic": True},
             "event_type": "FINDING_EVIDENCE_LINKED", "payload": {
                 "finding_id": finding_id, "engagement_id": str(engagement_id),
                 "capture_event_id": capture_id, "evidence_sha256": ARTIFACT_DIGEST,

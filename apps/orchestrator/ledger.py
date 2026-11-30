@@ -401,6 +401,10 @@ def record_finding_promotion(
             if evidence_sha256 is None or evidence_record_hash is None:
                 raise FindingEvidenceMissing(finding_id)
             linked = conn.execute(
+                """SELECT 1 FROM finding_evidence_receipts
+                   WHERE engagement_id = %s AND finding_id = %s
+                     AND sha256 = %s AND record_hash = %s
+                   LIMIT 1 FOR SHARE""",
                 """SELECT 1 FROM finding_evidence_receipts AS r
                    JOIN verified_finding_evidence AS e USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
                    WHERE engagement_id = %s AND finding_id = %s
