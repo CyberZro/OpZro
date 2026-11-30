@@ -360,6 +360,11 @@ def create_app(
             return local
         raise HTTPException(404, "Unknown audit event")
 
+    def stop_engagement(
+        id: UUID, resources: Services, request: Request,
+        bearer: HTTPAuthorizationCredentials | None,
+    ) -> StopResponse:
+        authenticate_killswitch(request, bearer)
     def stop_engagement(id: UUID, resources: Services) -> StopResponse:
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
@@ -384,8 +389,19 @@ def create_app(
         return stop_engagement(id, resources)
 
     @app.post(
+        "/engagements/{id}/killswitch",
+        responses={401: {"description": "Invalid emergency-stop credential"}},
+    )
+    def killswitch(
+        id: UUID, resources: Resources, request: Request,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> StopResponse:
+        return stop_engagement(id, resources, request, bearer)
+
+    @app.post(
         "/engagements/{id}/transition",
         responses={
+            401: {"description": "A halt event requires an emergency-stop credential."},
             401: {"description": "A non-human caller credential is missing or invalid."},
             403: {
                 "model": TransitionError,
@@ -437,6 +453,7 @@ def create_app(
                 require_review_transition(event, keys)
                 authenticate_killswitch(request, bearer)
             require_engagement_id(id, event)
+            return stop_engagement(id, resources, request, bearer)
             return stop_engagement(id, resources)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)

@@ -248,6 +248,12 @@ def test_stop_persists_during_notification_outage(
         raise RedisConnectionError("test outage")
 
     with monkeypatch.context() as patch:
+        patch.setattr(Redis, "publish", unavailable)
+        response = client.post(
+            path, content=b"malformed", headers={**STOP_HEADERS, "Content-Type": "application/json"},
+        )
+    assert response.status_code == 200
+    assert response.json()["notification_published"] is False
         patch.setattr(Redis, "eval", unavailable)
         response = client.post(path, content=b"malformed", headers={**STOP_HEADERS, "Content-Type": "application/json"})
     assert response.status_code == 200
@@ -347,6 +353,19 @@ def test_transition_to_stop_ignores_stale_source_and_retries_once(
         actor_type=ActorType.SYSTEM, from_state=EngagementState.COMPLETED_ARCHIVED,
         to_state=EngagementState.HALTED_KILLSWITCH, occurred_at=datetime.now(timezone.utc),
     )
+    denied = client.post(path, json=event.model_dump(mode="json"))
+    assert denied.status_code == 401
+    assert client.get(f"/engagements/{engagement_id}/state").json() == {"state": "INIT_SCOPING"}
+    assert ledger(client, engagement_id) == []
+    for _ in range(2):
+        response = client.post(path, json=event.model_dump(mode="json"), headers=STOP_HEADERS)
+        assert response.status_code == 200
+        assert response.json()["notification_published"]
+    stop, = ledger(client, engagement_id)
+    assert isinstance(stop.event, TransitionEvent)
+    assert stop.event.from_state == EngagementState.INIT_SCOPING
+    assert stop.event.to_state == EngagementState.HALTED_KILLSWITCH
+    assert stop.record_hash == response.json()["ledger_hash"]
     caller = transition_caller(
         engagement_id, event.actor_id, (event.from_state, event.to_state),
     )

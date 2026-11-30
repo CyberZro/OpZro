@@ -2,6 +2,13 @@
 
 Run the proxy on the trusted service network. Its operator-provisioned inputs are
 `ORCHESTRATOR_URL`, `POLICY_URL`, `EVIDENCE_URL`, `REDIS_URL`, `M4_AUDIT_TOKEN`,
+`M4_KILLSWITCH_TOKEN`, and `SCOPED_PROXY_WORKSPACE_DIR`. The killswitch token is
+a dedicated bearer credential accepted only by M2's emergency-stop paths; do
+not reuse the audit token. `SCOPED_PROXY_LISTEN` defaults to
+`127.0.0.1:8080`. Admission stays closed until the Redis killswitch subscription
+is acknowledged. Each plaintext request and CONNECT supplies exactly one
+`X-Security-Assessment-ID`. Decrypted requests inherit the CONNECT engagement;
+conflicting or duplicate inner IDs are rejected.
 `M4_KILLSWITCH_TOKEN`, `SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
 `SCOPED_PROXY_LISTEN` defaults to `127.0.0.1:8080`. Admission stays closed until
 the Redis killswitch subscription is acknowledged. Each plaintext request and

@@ -2,6 +2,8 @@
 
 ## Emergency-stop authentication
 
+`POST /engagements/{id}/killswitch` and halt events submitted through
+`POST /engagements/{id}/transition` require exactly one bearer credential.
 `POST /engagements/{id}/killswitch` requires exactly one bearer credential.
 Provision `M4_KILLSWITCH_TOKEN` to the scoped proxy and orchestrator for breaker
 delivery. Provision a distinct `OPERATOR_KILLSWITCH_TOKEN` to the authenticated
@@ -10,6 +12,7 @@ value before injecting that credential. Either credential grants only emergency
 stop authority. Missing, duplicate, wrong, or unconfigured credentials return
 401 before the engagement row or immutable ledger is touched.
 
+Authentication does not change stop semantics: every authenticated state may
 For the transition endpoint, a service must authenticate with a caller identity explicitly authorized for the engagement and halt edge. A human halt requires both the signed event and an emergency-stop bearer credential.
 
 After authorization, every authenticated state may
