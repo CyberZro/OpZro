@@ -51,7 +51,8 @@ def _save_draft(resources: Services, manifest: RoeManifest, existing_id: UUID | 
                 # PostgreSQL rechecks the predicate after acquiring the row lock,
                 # including when a transition or stop was ahead of this update.
                 updated = conn.execute(
-                    """UPDATE engagements SET roe_manifest = %s::jsonb, roe_signature_hash = NULL
+                    """UPDATE engagements SET roe_manifest = %s::jsonb, roe_signature_hash = NULL,
+                           active_roe_manifest_hash = NULL
                        WHERE id = %s AND current_state = 'INIT_SCOPING'""",
                     (document, owner),
                 )

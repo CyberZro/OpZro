@@ -125,6 +125,7 @@ pub struct Observed {
     pub hold_origin_response: bool,
     pub origin_release: Arc<tokio::sync::Notify>,
     pub stop_sender: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    manifest_hash: String,
     outbox: PathBuf,
 }
 impl Default for Observed {
@@ -156,6 +157,7 @@ impl Default for Observed {
             hold_origin_response: false,
             origin_release: Arc::new(tokio::sync::Notify::new()),
             stop_sender: None,
+            manifest_hash: String::new(),
             outbox: PathBuf::new(),
         }
     }
@@ -176,6 +178,19 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body, drop_ack, hold) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
+                    "state" if wire.line.contains("/authority ") => {
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some(b"Bearer delivery-fixture".as_slice()),
+                        );
+                        (
+                            200,
+                            json!({
+                                "state":"EVIDENCE_VERIFICATION",
+                                "roe_manifest_hash":state.manifest_hash.clone(),
+                            })
+                            .to_string()
+                            .into_bytes(),
                     "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
                         headers.push(("X-Killswitch-Epoch", "0".into()));
                         (
@@ -434,6 +449,7 @@ impl Fixture {
         .unwrap();
         let seen = Arc::new(Mutex::new(Observed {
             outbox: outbox.clone(),
+            manifest_hash: format!("{:x}", Sha256::digest(manifest.as_bytes())),
             ..Observed::default()
         }));
         let mut tasks = Vec::new();

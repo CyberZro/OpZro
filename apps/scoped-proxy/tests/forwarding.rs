@@ -113,6 +113,9 @@ struct Observed {
     killswitch_epoch: u64,
     halt_after_reservation: bool,
     stop_sender: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
+    manifest_hash: String,
+    authority_checks: usize,
+    pause_on_final_admission: bool,
     hold_evidence: bool,
     evidence_started: bool,
     evidence_release: Arc<tokio::sync::Notify>,
@@ -133,6 +136,27 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
+                    "state" if wire.line.contains("/authority ") => {
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some("Bearer forwarding-fixture")
+                        );
+                        state.authority_checks += 1;
+                        let authority_state = if state.pause_on_final_admission
+                            && state.authority_checks > 1
+                        {
+                            "CONTROLLED_VALIDATION"
+                        } else {
+                            "EVIDENCE_VERIFICATION"
+                        };
+                        (
+                            200,
+                            json!({
+                                "state":authority_state,
+                                "roe_manifest_hash":state.manifest_hash.clone(),
+                            })
+                            .to_string()
+                            .into_bytes(),
                     "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
                         headers.push((
                             "X-Killswitch-Epoch",
@@ -379,6 +403,7 @@ impl Fixture {
             format!("{:x}", Sha256::digest(manifest.as_bytes())),
         )
         .unwrap();
+        seen.lock().unwrap().manifest_hash = format!("{:x}", Sha256::digest(manifest.as_bytes()));
         let (inspection_ca, inspection_key) = ca();
         fs::write(directory.join("ca.pem"), inspection_ca.pem()).unwrap();
         fs::write(directory.join("ca-key.pem"), inspection_key.serialize_pem()).unwrap();
@@ -620,6 +645,35 @@ async fn plain_http_roundtrip_injects_attribution_and_confirms_evidence_and_comp
         assert!(response.line.contains("200"),"{response:?}"); assert_eq!(response.body,b"origin-response");
         fixture.assert_forwarded(path);
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn final_admission_recheck_keeps_matching_active_validation_paused() {
+    timeout(LIMIT, async {
+        let fixture = Fixture::start(None, false).await;
+        fixture.seen.lock().unwrap().pause_on_final_admission = true;
+        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET http://{}/paused HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",
+                    fixture.origin, fixture.origin,
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_wire(&mut BufReader::new(stream)).await;
+        assert!(response.line.contains("412"), "{response:?}");
+        let state = fixture.seen.lock().unwrap();
+        assert_eq!(state.authority_checks, 2);
+        assert!(state.evaluations.is_empty());
+        assert!(state.receipts.is_empty());
+        assert!(state.origins.is_empty());
+        assert_eq!(state.origin_connections, 0);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 const ID: &str = "93939393-3232-4242-8181-121212121212";
 const RECEIPT: &str = "301a8a70-da65-4c3a-a8e9-b1483cd3bd81";
+const MISMATCH: &str = concat!(
+    "00000000000000000000000000000000",
+    "00000000000000000000000000000000",
+);
 const PLAN_ID: &str = "bf5af540-147a-4976-844b-3f2b3ce5e4fd";
 const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 const M4_TOKEN: &str = "loopback-test-only";
@@ -74,6 +78,7 @@ struct Received {
     path: String,
     authorization: Option<String>,
     body: Bytes,
+    authorization: Option<String>,
 }
 
 async fn service(
@@ -111,6 +116,11 @@ async fn service(
                     authorization: parts.headers.get(hyper::header::AUTHORIZATION)
                         .and_then(|value| value.to_str().ok()).map(str::to_owned),
                     body: body.collect().await.unwrap().to_bytes(),
+                    authorization: parts
+                        .headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
                 };
                 let _ = tx.send(call).await;
                 Ok::<_, Infallible>(response)
@@ -287,29 +297,93 @@ async fn rejects_evaluation_without_m4_credential_before_network() {
 
 #[tokio::test]
 async fn gates_before_lock_and_after_halt_or_closure() {
-    for (state, expected) in [
-        ("INIT_SCOPING", Err(StateError::PreconditionFailed)),
-        ("HALTED_KILLSWITCH", Err(StateError::PreconditionFailed)),
-        ("COMPLETED_ARCHIVED", Err(StateError::PreconditionFailed)),
-        ("ROE_LOCKED", Ok(())),
-        ("CONTROLLED_VALIDATION", Ok(())),
-        ("UNKNOWN", Err(StateError::Unavailable)),
+    let (digest, _) = fixture_manifest();
+    for (state, authority_hash, local_hash, expected) in [
+        (
+            "INIT_SCOPING",
+            None,
+            None,
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "HALTED_KILLSWITCH",
+            Some(digest.as_str()),
+            Some(digest.as_str()),
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "COMPLETED_ARCHIVED",
+            Some(digest.as_str()),
+            Some(digest.as_str()),
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "ROE_LOCKED",
+            Some(digest.as_str()),
+            Some(digest.as_str()),
+            Ok(()),
+        ),
+        (
+            "ROE_LOCKED",
+            Some(digest.as_str()),
+            None,
+            Err(StateError::Unavailable),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            Some(digest.as_str()),
+            Some(digest.as_str()),
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            Some(MISMATCH),
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            None,
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        (
+            "UNKNOWN",
+            Some(digest.as_str()),
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
     ] {
-        let (origin, mut calls) =
-            service(StatusCode::OK, json!({"state":state}).to_string(), &[]).await;
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let (origin, mut calls) = service(
+            StatusCode::OK,
+            json!({"state":state,"roe_manifest_hash":authority_hash}).to_string(),
+            &[],
+        )
+        .await;
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_audit_token("loopback-test-only")
+            .unwrap();
         assert_eq!(
-            client.check_state(Uuid::parse_str(ID).unwrap()).await,
+            client
+                .check_state(Uuid::parse_str(ID).unwrap(), local_hash)
+                .await,
             expected
         );
         let call = calls.recv().await.unwrap();
         assert_eq!(call.method, hyper::Method::GET);
+        assert_eq!(call.path, format!("/engagements/{ID}/authority"));
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some("Bearer loopback-test-only")
+        );
         assert_eq!(call.path, format!("/engagements/{ID}/validation-admission"));
     }
 }
 
 #[tokio::test]
 async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
+    let (digest, _) = fixture_manifest();
     for (status, body, expected) in [
         (
             StatusCode::NOT_FOUND,
@@ -328,9 +402,14 @@ async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
         ),
     ] {
         let (origin, _) = service(status, body.to_string(), &[]).await;
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_audit_token("loopback-test-only")
+            .unwrap();
         assert_eq!(
-            client.check_state(Uuid::parse_str(ID).unwrap()).await,
+            client
+                .check_state(Uuid::parse_str(ID).unwrap(), Some(&digest))
+                .await,
             Err(expected)
         );
     }

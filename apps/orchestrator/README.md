@@ -30,7 +30,23 @@ has already moved the engagement out of scoping, replacement returns 409
 The manifest digest is lowercase SHA-256 of the UTF-8 bytes of
 `RoeManifest.model_dump_json()`, the serialization used by the existing manifest
 registry. Draft persistence, registry provisioning, and the signed transition
-to `ROE_LOCKED` are separate operations.
+to `ROE_LOCKED` are separate operations. The lock event must set
+`roe_manifest_hash` to that returned digest before signing. M2 recomputes the
+stored draft under the engagement row lock and atomically persists the matching
+digest as the active authority; missing and stale bindings are rejected without
+changing state or appending a ledger row.
+
+M3 and M4 authenticate `GET /engagements/{id}/authority` with the configured
+`M4_AUDIT_TOKEN`. The response carries both state and `roe_manifest_hash`.
+The existing unauthenticated `/state` response remains available for
+operator-facing state display, but it is not an admission authority.
+
+The cockpit currently prepares lock envelopes without `roe_manifest_hash`.
+Those envelopes remain incompatible with this proposed contract and receive
+`ROE_BINDING_REQUIRED`; the cockpit signing bridge must be updated before the
+new lock workflow can be used. This compatibility gap does not lift the active
+validation pause: `AWAITING_HITL_GATE → CONTROLLED_VALIDATION` still returns
+403 `TRANSITION_UNAVAILABLE` without changing state or appending a ledger row.
 
 `GET /engagements/{id}/tasks`, `/findings`, and `/plans` return arrays of
 `WorkflowTask`, `Finding`, and `ValidationPlan` for the engagement, ordered by
@@ -61,6 +77,9 @@ promoting or reporting those findings; CAS uploads remain idempotent.
 
 ## Signing a validation transition
 
+This compatibility contract remains documented for a future, separately
+approved removal of the active-validation pause; the endpoint currently returns
+403 `TRANSITION_UNAVAILABLE` before applying a plan approval.
 Every `HUMAN_OPERATOR` transition must carry a valid Ed25519 signature from
 `ORCHESTRATOR_OPERATOR_PUBLIC_KEYS`, including transitions whose target is not
 human-only. The signature authenticates the operator and binds the actor,

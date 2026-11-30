@@ -32,6 +32,15 @@ struct Gateway {
     evidence: TcpListener,
     target: TcpListener,
     redis: Subscription,
+    root: PathBuf,
+    manifest_hash: String,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self._process.start_kill();
+        let _ = fs::remove_dir_all(&self.root);
+    }
     outbox: PathBuf,
 }
 
@@ -42,11 +51,23 @@ impl Gateway {
         let policy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let evidence = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = std::env::temp_dir().join(format!("redops-gateway-{}", Uuid::new_v4()));
+        let workspace = root.join(ID);
+        fs::create_dir_all(&workspace).unwrap();
+        let manifest = json!({
+            "engagement_id":ID,
+            "traffic_constraints":{"circuit_breaker_5xx_threshold":5},
+        })
+        .to_string();
+        let manifest_hash = format!("{:x}", Sha256::digest(manifest.as_bytes()));
+        fs::write(workspace.join("manifest.json"), manifest).unwrap();
+        fs::write(workspace.join("manifest.sha256"), &manifest_hash).unwrap();
         let root = std::env::temp_dir().join(format!("m4-gateway-{}", Uuid::new_v4()));
         let outbox = root.join("outbox");
         fs::create_dir(&root).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_scoped-proxy"))
             .env("SCOPED_PROXY_LISTEN", "127.0.0.1:0")
+            .env("SCOPED_PROXY_WORKSPACE_DIR", &root)
             .env(
                 "ORCHESTRATOR_URL",
                 format!("http://{}", orchestrator.local_addr().unwrap()),
@@ -92,6 +113,8 @@ impl Gateway {
             evidence,
             target,
             redis: subscription,
+            root,
+            manifest_hash,
             outbox,
         };
         // A missing ID distinguishes an acknowledged subscription from setup.
@@ -149,6 +172,11 @@ impl Gateway {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            line,
+            format!("GET /engagements/{ID}/authority HTTP/1.1\r\n")
+        );
+        let mut authenticated = false;
         assert_eq!(line, format!("GET /engagements/{ID}/validation-admission HTTP/1.1\r\n"));
         loop {
             line.clear();
@@ -156,7 +184,11 @@ impl Gateway {
             if line == "\r\n" {
                 break;
             }
+            if line.eq_ignore_ascii_case(&format!("Authorization: Bearer {TEST_TOKEN}\r\n")) {
+                authenticated = true;
+            }
         }
+        assert!(authenticated);
         reader.into_inner()
     }
 
@@ -248,17 +280,20 @@ async fn enforces_state_at_the_listener_before_any_reservation_or_target_connect
             ("INIT_SCOPING", false, 412, "PRECONDITION_FAILED"),
             ("HALTED_KILLSWITCH", false, 412, "PRECONDITION_FAILED"),
             ("COMPLETED_ARCHIVED", true, 412, "PRECONDITION_FAILED"),
-            ("CONTROLLED_VALIDATION", false, 503, "MANIFEST_UNAVAILABLE"),
+            ("CONTROLLED_VALIDATION", false, 412, "PRECONDITION_FAILED"),
             (
                 "CONTROLLED_VALIDATION",
                 true,
-                403,
-                "OPAQUE_TUNNEL_NOT_ALLOWED",
+                412,
+                "PRECONDITION_FAILED",
             ),
         ] {
             let caller = gateway.request(connect, &[ID]).await;
             let mut upstream = gateway.state_call().await;
-            let body = json!({"state":state}).to_string();
+            let body = json!({
+                "state":state, "roe_manifest_hash":&gateway.manifest_hash,
+            })
+            .to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -355,12 +390,17 @@ async fn audit_outage_leaves_pre_200_rejection_in_the_durable_outbox() {
         let gateway = Gateway::start().await;
         let caller = gateway.request(true, &[ID]).await;
         let mut state = gateway.state_call().await;
-        let body = br#"{"state":"CONTROLLED_VALIDATION"}"#;
+        let body = json!({
+            "state":"EVIDENCE_VERIFICATION",
+            "roe_manifest_hash":&gateway.manifest_hash,
+        })
+        .to_string();
         let head = format!(
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         state.write_all(head.as_bytes()).await.unwrap();
+        state.write_all(body.as_bytes()).await.unwrap();
         state.write_all(body).await.unwrap();
         let _artifact = acknowledge_evidence(&gateway.evidence).await;
         let (mut pending, _) = gateway.orchestrator.accept().await.unwrap();

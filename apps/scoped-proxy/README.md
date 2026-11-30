@@ -45,6 +45,16 @@ The registry owner verifies RoE authorization before provisioning, following
 M3's existing registry contract. Provision M3 accounting once through
 `AccountStore.initialize`. The proxy loads manifests and origin roots at startup;
 restart it after changing those files. M3 still checks its current registry and
+authenticated M2 authority on every admission. M4 independently compares the
+workspace digest with that authority before requesting M3 policy. A missing,
+invalid, stale, or mismatched workspace fails closed.
+
+Active validation remains paused. A matching digest does not authorize
+`CONTROLLED_VALIDATION`: M4 rejects that state at the listener and repeats the
+authenticated digest-bearing authority check immediately before M3 evaluation,
+so no policy reservation or origin connection can be created through a stale
+listener decision. Post-lock non-active state checks remain available for
+evidence, remediation, reporting, and teardown workflows.
 engagement state on every admission. M4 authenticates each admission and
 settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
 never sent as an unauthenticated policy request. A missing or invalid workspace

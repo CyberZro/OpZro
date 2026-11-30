@@ -108,6 +108,10 @@ impl BoundManifest {
         self.engagement_id
     }
 
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub fn breaker_threshold(&self) -> NonZeroU64 {
         self.breaker_threshold
     }
@@ -393,12 +397,19 @@ impl PolicyClient {
         Ok(committed)
     }
 
-    /// This checks invariant 3 only. M3 separately enforces active validation.
-    pub async fn check_state(&self, id: Uuid) -> Result<(), StateError> {
+    /// Check invariant 3 and bind every post-lock admission to M2's active RoE.
+    /// CONTROLLED_VALIDATION stays closed until the active-validation pause is
+    /// removed by a separately reviewed architecture change.
+    pub async fn check_state(
+        &self,
+        id: Uuid,
+        expected_manifest_hash: Option<&str>,
+    ) -> Result<(), StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StateResponse {
             state: String,
+            roe_manifest_hash: Option<String>,
             #[serde(rename = "approval")]
             _approval: Option<serde_json::Value>,
         }
@@ -408,10 +419,16 @@ impl PolicyClient {
             reason: String,
         }
         let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/authority"));
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
         url.set_path(&format!("/engagements/{id}/validation-admission"));
         let response = self
             .http
             .get(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
@@ -437,10 +454,28 @@ impl PolicyClient {
             | "DISCOVERY_PASSIVE"
             | "ANALYTICAL_TRIAGE"
             | "AWAITING_HITL_GATE"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION"
+                if expected_manifest_hash.is_some()
+                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
+            {
+                Ok(())
+            }
+            "CONTROLLED_VALIDATION"
+                if expected_manifest_hash.is_some()
+                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
+            {
+                Err(StateError::PreconditionFailed)
+            }
+            "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
             | "CONTROLLED_VALIDATION"
             | "EVIDENCE_VERIFICATION"
             | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION" => Ok(()),
+            | "RETEST_VERIFICATION" => Err(StateError::Unavailable),
             _ => Err(StateError::Unavailable),
         }
     }

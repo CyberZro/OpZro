@@ -18,6 +18,8 @@ CREATE TABLE engagements (
     current_state engagement_state NOT NULL DEFAULT 'INIT_SCOPING',
     roe_manifest jsonb,
     roe_signature_hash char(64) CHECK (roe_signature_hash ~ '^[0-9a-f]{64}$'),
+    active_roe_manifest_hash char(64)
+        CHECK (active_roe_manifest_hash ~ '^[0-9a-f]{64}$'),
     CHECK (roe_manifest IS NULL OR (
         jsonb_typeof(roe_manifest -> 'engagement_id') = 'string'
         AND (roe_manifest ->> 'engagement_id')::uuid = id

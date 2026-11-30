@@ -369,6 +369,13 @@ impl Transport {
     pub fn provisioned(&self, id: Uuid) -> bool {
         self.workspaces.contains_key(&id) && self.evidence.is_some()
     }
+    pub fn manifest_digest(&self, id: Uuid) -> Option<&str> {
+        self.workspaces
+            .get(&id)
+            .map(|workspace| workspace.manifest.digest())
+    }
+    pub fn evidence(&self) -> Option<&EvidenceClient> {
+        self.evidence.as_ref()
     pub fn rejection_outbox(&self) -> Option<&Outbox> {
         self.rejection_outbox.as_ref()
     }
@@ -419,7 +426,10 @@ impl Transport {
             let state = tokio::select! {
                 biased;
                 () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
-                result = Timing::measure_work(&timing, self.policy.check_state(id)) => result,
+                result = Timing::measure_work(
+                    &timing,
+                    self.policy.check_state(id, self.manifest_digest(id)),
+                ) => result,
             };
             Timing::record(&timing, "state", phase_started);
             match state {
@@ -551,6 +561,28 @@ impl Transport {
             .is_some_and(|outbox| outbox.admission_blocked(id))
         {
             return deny(StatusCode::SERVICE_UNAVAILABLE, "OUTBOX_UNAVAILABLE");
+        }
+        // Recheck M2 immediately before asking M3 to reserve capacity. The
+        // listener check can become stale while a request body or DNS answer is
+        // pending; a matching CONTROLLED_VALIDATION digest remains paused here.
+        let phase_started = Instant::now();
+        let state = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
+            result = Timing::measure_work(
+                &timing,
+                self.policy.check_state(id, Some(workspace.manifest.digest())),
+            ) => result,
+        };
+        Timing::record(&timing, "state", phase_started);
+        match state {
+            Ok(()) => (),
+            Err(crate::policy_client::StateError::PreconditionFailed) => {
+                return deny(StatusCode::PRECONDITION_FAILED, "PRECONDITION_FAILED");
+            }
+            Err(crate::policy_client::StateError::Unavailable) => {
+                return deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE");
+            }
         }
         let timestamp = OffsetDateTime::now_utc()
             .format(&Rfc3339)
