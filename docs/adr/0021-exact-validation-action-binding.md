@@ -10,3 +10,8 @@ request it will forward; M3 denies any component or plan-identity mismatch
 before its atomic rate/count reservation, and M4 rechecks the plan identity
 with the killswitch epoch immediately before origin work. Draft plans may omit
 the action, but cannot enter `CONTROLLED_VALIDATION` until an action is present.
+
+The action's nonce is globally unique in `validation_plans` (partial unique
+index on `approved_action->>'nonce'`), so an approval over one canonical action
+cannot be copied into a second plan row. See ADR-0022 for how this binding was
+re-landed after the 2026-11-30 merge corruption.
