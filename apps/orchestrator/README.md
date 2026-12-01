@@ -2,8 +2,6 @@
 
 ## Emergency-stop authentication
 
-`POST /engagements/{id}/killswitch` and halt events submitted through
-`POST /engagements/{id}/transition` require exactly one bearer credential.
 `POST /engagements/{id}/killswitch` requires exactly one bearer credential.
 Provision `M4_KILLSWITCH_TOKEN` to the scoped proxy and orchestrator for breaker
 delivery. Provision a distinct `OPERATOR_KILLSWITCH_TOKEN` to the authenticated
@@ -12,7 +10,6 @@ value before injecting that credential. Either credential grants only emergency
 stop authority. Missing, duplicate, wrong, or unconfigured credentials return
 401 before the engagement row or immutable ledger is touched.
 
-Authentication does not change stop semantics: every authenticated state may
 For the transition endpoint, a service must authenticate with a caller identity explicitly authorized for the engagement and halt edge. A human halt requires both the signed event and an emergency-stop bearer credential.
 
 After authorization, every authenticated state may
@@ -28,7 +25,8 @@ draft starts in `INIT_SCOPING` and returns HTTP 201 with `engagement_id` and
 `manifest_hash`. A duplicate ID returns 409. `PUT /engagements/{id}/roe`
 replaces the draft and returns the same receipt with HTTP 200. If a transition
 has already moved the engagement out of scoping, replacement returns 409
-`STATE_MISMATCH`. Draft replacement clears any prior `roe_signature_hash`.
+`STATE_MISMATCH`. Draft replacement clears any prior `roe_signature_hash` and
+`active_roe_manifest_hash`.
 
 The manifest digest is lowercase SHA-256 of the UTF-8 bytes of
 `RoeManifest.model_dump_json()`, the serialization used by the existing manifest
@@ -80,9 +78,6 @@ promoting or reporting those findings; CAS uploads remain idempotent.
 
 ## Signing a validation transition
 
-This compatibility contract remains documented for a future, separately
-approved removal of the active-validation pause; the endpoint currently returns
-403 `TRANSITION_UNAVAILABLE` before applying a plan approval.
 Every `HUMAN_OPERATOR` transition must carry a valid Ed25519 signature from
 `ORCHESTRATOR_OPERATOR_PUBLIC_KEYS`, including transitions whose target is not
 human-only. The signature authenticates the operator and binds the actor,
@@ -105,8 +100,12 @@ Provision these secrets through the service secret store and have production
 ingress strip untrusted `Authorization` headers before adding the credential
 for its authenticated workload. Rotate or remove an entry when its actor,
 engagement assignment, or edge authority changes. The standalone killswitch
-endpoint remains credential-free by design and records server-derived
-`orchestrator:killswitch` attribution.
+endpoint requires the emergency-stop credentials described above and records
+server-derived `orchestrator:killswitch` attribution.
+
+This compatibility contract remains documented for a future, separately
+approved removal of the active-validation pause; the endpoint currently returns
+403 `TRANSITION_UNAVAILABLE` before applying a plan approval.
 
 For `AWAITING_HITL_GATE → CONTROLLED_VALIDATION`, select the plan from the
 engagement's plan listing. Compute its digest from the full returned object,
@@ -129,19 +128,6 @@ plan receives 404 `PLAN_NOT_FOUND`. A stale digest receives 409
 
 The frozen database uses a text plan key. ADR-0019 references the canonical
 lowercase, hyphenated UUID spelling of that key. Legacy text IDs remain
-listable. An activatable row additionally carries `approved_action` and
-`action_digest`. The action binds scheme, normalized authority and explicit
-port, method, raw path/query, canonical end-to-end header bytes, body SHA-256,
-expected delta, maximum executions, expiry, and nonce. Each required approver
-signs the raw 32-byte action digest. M2 verifies those signatures before the
-transition, while the transition signer binds the complete plan row.
-
-`GET /engagements/{id}/active-plan` succeeds only in `CONTROLLED_VALIDATION`
-when the current plan row still matches the plan hash in the latest transition.
-M3 and M4 use this live binding on every admission. Legacy or proposal rows with
-no action remain listable but receive `PLAN_ACTION_REQUIRED` if submitted for
-activation. Ledger verification uses historical event payloads and needs no
-live plan lookup.
 listable. The signed row covers `engagement_id`, `id`, `blast_radius`,
 `approved_action`, `approver_sig`, and `second_approver_sig`. The action binds
 scheme, normalized authority and explicit port, raw path and query, method,

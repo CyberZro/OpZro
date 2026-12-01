@@ -1,16 +1,18 @@
 # Policy admission and settlement
 
 Admission still reads and SHA-256 verifies the active manifest file on every
-request, then checks fresh Redis state/time and M2 authority. The authenticated
-authority response must report `CONTROLLED_VALIDATION` and the same manifest
-digest selected by the request; missing or mismatched bindings deny before a
-reservation. Admission obtains
-request, then checks fresh Redis state/time and M2's active validation plan. Admission obtains
-request, then checks fresh Redis state/time and M2 authority. The authenticated
-authority response is compared with the request's manifest digest, but active
-validation remains paused: even an exact `CONTROLLED_VALIDATION` and digest
-match returns `TRANSITION_UNAVAILABLE` before a reservation. Missing or
-mismatched bindings return `STATE_DENIED`. Admission obtains
+request, then checks fresh Redis state/time and M2 authority. Under the ADR-0021
+temporary pause, M3 first consults M2's `validation-admission` authority; its
+423 returns `ACTIVE_VALIDATION_PAUSED` before any further M2 call and before a
+reservation. Only when that authority allows the exact plan does M3 also read
+M2's authenticated `GET /engagements/{id}/authority` (bearer `M4_AUDIT_TOKEN`,
+or the `authority_token` argument) and require `CONTROLLED_VALIDATION` with an
+active RoE manifest digest equal to the request's `manifest_hash` (ADR-0021
+active RoE manifest binding). A null, stale or different digest, or a different
+state, returns `ROE_MANIFEST_MISMATCH`; a transport failure, non-200 answer or
+malformed body returns `STATE_UNAVAILABLE`. M3 adds no separate hard-coded
+`TRANSITION_UNAVAILABLE`: the validation-admission pause already closes it, and
+M2 rejects entry to `CONTROLLED_VALIDATION`. Admission obtains
 the bucket, receipt count and Redis `TIME` in one atomic Lua snapshot, saving
 one Redis round trip compared with separate snapshot and clock commands.
 Bucket arithmetic stays in Python, and each CAS retry takes a new snapshot.
@@ -21,13 +23,11 @@ after a cache hit. The bounded
 manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
-snapshot and clock, then starts a new M2 active-plan GET while evaluating OPA. Both
-snapshot and clock, then starts a new M2 authority GET while evaluating OPA. Both
-results must allow before the reservation CAS. State denial or failure takes
-precedence over the policy result, as before. An OPA query may therefore run
-snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
-results must allow before the reservation CAS. M2's response carries the exact
-hash-bound active plan and latest durable halt/reset ledger epoch. M3 recomputes
+snapshot and clock, then starts a new M2 admission-authority check while evaluating OPA.
+Both results must allow before the reservation CAS. M2's validation-admission
+response carries the exact hash-bound active plan and latest durable halt/reset
+ledger epoch, and the separate authenticated authority read binds the active
+RoE manifest digest. M3 recomputes
 the canonical request digest from M4's scheme, explicit authority and port,
 method, raw path and query, ordered end-to-end headers, and body digest, then
 compares every field with the approved action. The same Redis Lua operation
@@ -39,13 +39,7 @@ over the policy result, as before. An OPA query may therefore run
 during an eventual M2 denial;
 it accesses only the configured policy service and cannot authorize egress.
 Backwards accounting time and invalid accounting retain their earlier priority.
-There is no cached state, plan, or allow. M3 compares the active plan identity,
-scheme, normalized authority and port, method, raw path/query, canonical header
-bytes, and body digest before the reservation CAS. The same CAS increments the
-plan's retained execution count; completion never refunds it. Plan expiry uses
-fresh service UTC after the authority check joins, and expiry or count exhaustion
-denies without a reservation. Preserve `plan_uses` with the existing durable
-engagement bucket during backup, restore, and archival.
+There is no cached state or cached allow.
 
 After M2 joins an initial OPA allow, admission samples UTC again. It requests a
 full fresh OPA evaluation if the clock is naive, moved backwards, crossed a UTC

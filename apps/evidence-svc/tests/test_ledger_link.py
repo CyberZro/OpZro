@@ -124,11 +124,6 @@ def upload(store: ArtifactStore, data: bytes) -> str:
     return digest
 
 
-def test_retries_persist_deduplicated_links_to_both_ledger_shapes(migrated_database: str, tmp_path: Path) -> None:
-    seed = seed_ledger(migrated_database)
-    store = ArtifactStore(tmp_path)
-    index = LinkIndex(migrated_database, store)
-    alpha, beta = upload(store, b"alpha"), upload(store, b"beta")
 def test_metadata_is_private_on_a_traversable_root(tmp_path: Path) -> None:
     tmp_path.chmod(0o755)
     prior_umask = os.umask(0o022)
@@ -167,10 +162,6 @@ def test_retries_persist_deduplicated_authoritative_link(migrated_database: str,
         attempts = [pool.submit(index.link, seed.finding_id, digest, seed.audit_hash) for _ in range(6)]
         for attempt in attempts:
             attempt.result()
-    index.link(seed.finding_id, alpha, seed.audit_hash, seed.engagement_id)
-    index.link(seed.finding_id, beta, seed.audit_hash)
-    restarted = LinkIndex(migrated_database, ArtifactStore(tmp_path))
-    assert restarted.artifacts(seed.finding_id) == sorted([alpha, beta])
     index.link(seed.finding_id, digest, seed.audit_hash, seed.engagement_id)
     restarted = LinkIndex(tmp_path, migrated_database, ArtifactStore(tmp_path))
     assert restarted.artifacts(seed.finding_id) == [digest]
@@ -185,8 +176,6 @@ def test_shared_finding_id_requires_owner_on_lookup(migrated_database: str, tmp_
     left = seed_ledger(migrated_database, evidence_sha256=digest)
     right = seed_ledger(migrated_database)
     store = ArtifactStore(tmp_path)
-    digest = upload(store, b"left")
-    index = LinkIndex(migrated_database, store)
     assert upload(store, raw) == digest
     index = LinkIndex(tmp_path, migrated_database, store)
     index.link(left.finding_id, digest, left.audit_hash)
@@ -226,8 +215,6 @@ def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: P
         capture_event_changes={"event_type": "PROXY_REQUEST_INCOMPLETE"},
     )
     store = ArtifactStore(tmp_path)
-    digest = upload(store, b"valid evidence")
-    index = LinkIndex(migrated_database, store)
     assert upload(store, raw) == digest
     index = LinkIndex(tmp_path, migrated_database, store)
     for name, artifact, record in [
@@ -248,18 +235,6 @@ def test_revalidates_blob_finding_and_ledger(migrated_database: str, tmp_path: P
     assert index.artifacts(seed.finding_id) == []
     assert upload(store, raw) == digest
     assert index.artifacts(seed.finding_id) == [digest]
-    with psycopg.connect(migrated_database) as conn:
-        with pytest.raises(psycopg.errors.ForeignKeyViolation):
-            conn.execute("DELETE FROM findings WHERE engagement_id = %s", (seed.engagement_id,))
-        conn.rollback()
-    assert index.artifacts(seed.finding_id) == [digest]
-
-    with psycopg.connect(migrated_database) as conn:
-        with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="append-only"):
-            conn.execute(
-                "DELETE FROM finding_evidence_receipts WHERE engagement_id = %s",
-                (seed.engagement_id,),
-            )
     # Durable receipts preserve the owning finding. A stale local index
     # cannot remove or transfer the PostgreSQL association.
     with pytest.raises(psycopg.errors.ForeignKeyViolation), psycopg.connect(migrated_database) as conn:
@@ -276,8 +251,6 @@ def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path:
         capture_event_changes={"event_type": "PROXY_REQUEST_INCOMPLETE"},
     )
     store = ArtifactStore(tmp_path)
-    digest = upload(store, b"sample")
-    index = LinkIndex(migrated_database, store)
     assert upload(store, raw) == digest
     index = LinkIndex(tmp_path, migrated_database, store)
     index.link(seed.finding_id, digest, seed.audit_hash)
@@ -290,9 +263,6 @@ def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path:
         )
     with pytest.raises(MissingEvidence):
         index.link(seed.finding_id, digest, seed.audit_hash)
-    # The seq_id-bound receipt remains authoritative even if a later corrupt
-    # ledger row copies its hash; only a new ambiguous link is refused.
-    assert index.has_linked_evidence(seed.finding_id)
     assert not index.has_linked_evidence(seed.finding_id)
     assert not index.has_live_artifact_link(seed.engagement_id, digest)
 

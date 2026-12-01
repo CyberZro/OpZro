@@ -172,10 +172,8 @@ def test_listings_return_only_owned_rows_in_stable_id_order(client: TestClient, 
         ],
         "plans": [
             {"id": "First", "engagement_id": str(eid), "blast_radius": "DESTRUCTIVE",
-             "approved_action": None, "action_digest": None,
              "approver_sig": first_sig, "second_approver_sig": second_sig},
             {"id": "second", "engagement_id": str(eid), "blast_radius": "READ_ONLY",
-             "approved_action": None, "action_digest": None,
              "approver_sig": None, "second_approver_sig": None},
         ],
     }

@@ -149,50 +149,6 @@ def test_destructive_plan_requires_independent_approvals() -> None:
     assert approved.second_approver_sig == second
 
 
-def test_approved_action_digest_binds_canonical_request_and_limits() -> None:
-    action = ApprovedAction.model_validate({
-        "scheme": "https", "authority": "api.staging.example.com:443", "method": "POST",
-        "path_and_query": "/v1/validate?case=exact",
-        "headers": [{"name": "authorization", "value_hex": "4265617265722074657374"}],
-        "body_sha256": "ab" * 32, "expected_delta": "Create one reversible test record",
-        "max_executions": 1, "expires_at": "2026-12-02T00:00:00Z",
-        "nonce": "05a9df1b-9d97-42f8-b7eb-4cb70f474c42",
-    })
-    digest = action.digest()
-    key = Ed25519PrivateKey.generate()
-    approval = Ed25519Signature(signer_id="op-A", signature=key.sign(bytes.fromhex(digest)).hex())
-    plan = ValidationPlan(
-        id="plan-001", engagement_id="eng_9f82a1c4", blast_radius=BlastRadius.REVERSIBLE,
-        approved_action=action, action_digest=digest, approver_sig=approval,
-    )
-    assert json.loads(action.canonical_envelope()) == action.model_dump(mode="json")
-    assert plan.action_digest == digest
-    for field, replacement in {
-        "method": "GET", "path_and_query": "/v1/validate?case=other",
-        "body_sha256": "cd" * 32, "max_executions": 2,
-        "nonce": "79675bae-9c38-4a40-9a06-b00ff9e11512",
-    }.items():
-        assert action.model_copy(update={field: replacement}).digest() != digest
-    with pytest.raises(ValidationError, match="digest does not match"):
-        ValidationPlan.model_validate({**plan.model_dump(mode="json"), "action_digest": "00" * 32})
-
-
-def test_approved_headers_require_safe_canonical_form() -> None:
-    base = {
-        "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
-        "path_and_query": "/", "body_sha256": "00" * 32, "expected_delta": "Read status",
-        "max_executions": 1, "expires_at": "2026-12-02T00:00:00Z",
-        "nonce": "05a9df1b-9d97-42f8-b7eb-4cb70f474c42",
-    }
-    for headers in (
-        [{"name": "host", "value_hex": "6578616d706c65"}],
-        [
-            {"name": "x-z", "value_hex": "31"},
-            {"name": "authorization", "value_hex": "32"},
-        ],
-    ):
-        with pytest.raises(ValidationError):
-            ApprovedAction.model_validate({**base, "headers": headers})
 def test_approved_action_digest_binds_every_egress_component() -> None:
     action = ApprovedAction.model_validate({
         "scheme": "https",

@@ -12,7 +12,6 @@ from uuid import UUID
 
 from contracts.events import ActorType, AuditEvent, EngagementState, Sha256Hex, TransitionEvent
 from contracts.ledger import LedgerRecord
-from contracts.plans import ValidationPlan
 from contracts.plans import ActivePlan
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -31,11 +30,9 @@ from deps import Services, services
 from engagements import router as engagements_router
 from finding_promotions import router as finding_promotions_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_active_plan, get_state, halt_engagement, read_ledger,
-    AuditReplayConflict, EngagementNotFound, get_authority, get_state, halt_engagement, read_ledger,
-    record_audit_event, record_review_transition,
-    AuditReplayConflict, EngagementNotFound, get_control_authority, get_killswitch_control,
-    halt_engagement, read_ledger, record_audit_event, record_review_transition,
+    AuditReplayConflict, EngagementNotFound, get_authority, get_control_authority,
+    get_killswitch_control, halt_engagement, read_ledger, record_audit_event,
+    record_review_transition,
 )
 from signatures import load_operator_public_keys
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
@@ -50,16 +47,6 @@ Resources = Annotated[Services, Depends(services)]
 class StateResponse(BaseModel):
     state: EngagementState
     approval: ActivePlan | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class AuthorityResponse(BaseModel):
-    state: EngagementState
-    roe_manifest_hash: Sha256Hex | None
-
-
-class ActivePlanResponse(BaseModel):
-    plan: ValidationPlan
-    approved_plan_hash: str
 
 
 class AuthorityResponse(BaseModel):
@@ -274,26 +261,6 @@ def create_app(
             state, manifest_hash = get_authority(conn, id)
         return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
 
-    @app.get(
-        "/engagements/{id}/active-plan",
-        responses={
-            403: {"model": TransitionError, "description": "Stored plan approvals are invalid."},
-            404: {"model": TransitionError, "description": "Unknown engagement."},
-            409: {"model": TransitionError, "description": "No unchanged plan is active."},
-            422: {"model": TransitionError, "description": "The active row lacks an exact action."},
-        },
-    )
-    def active_plan(id: UUID, resources: Resources) -> ActivePlanResponse:
-        with resources.database.connection() as conn:
-            plan, digest = get_active_plan(conn, id, keys)
-        return ActivePlanResponse(plan=plan, approved_plan_hash=digest)
-
-    @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
-    def authority(id: UUID, resources: Resources) -> AuthorityResponse:
-        with resources.database.connection() as conn:
-            state, manifest_hash = get_authority(conn, id)
-        return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
-
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
                since: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0) -> list[LedgerRecord]:
@@ -392,11 +359,6 @@ def create_app(
             return local
         raise HTTPException(404, "Unknown audit event")
 
-    def stop_engagement(
-        id: UUID, resources: Services, request: Request,
-        bearer: HTTPAuthorizationCredentials | None,
-    ) -> StopResponse:
-        authenticate_killswitch(request, bearer)
     def stop_engagement(id: UUID, resources: Services) -> StopResponse:
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
@@ -421,41 +383,20 @@ def create_app(
         return stop_engagement(id, resources)
 
     @app.post(
-        "/engagements/{id}/killswitch",
-        responses={401: {"description": "Invalid emergency-stop credential"}},
-    )
-    def killswitch(
-        id: UUID, resources: Resources, request: Request,
-        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-    ) -> StopResponse:
-        return stop_engagement(id, resources, request, bearer)
-
-    @app.post(
         "/engagements/{id}/transition",
         responses={
-            401: {"description": "A halt event requires an emergency-stop credential."},
             401: {"description": "A non-human caller credential is missing or invalid."},
             403: {
                 "model": TransitionError,
-                "description": "A transition or plan-approval signature is missing or invalid.",
+                "description": (
+                    "The authenticated caller scope, a required transition signature, "
+                    "or a stored plan approval signature is missing or invalid, or "
+                    "active validation is paused."
+                ),
             },
             404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
-            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or incomplete plan action/binding."},
-                "description": "A required human signature is missing or invalid, an optional signature is invalid, or active validation is paused.",
-            },
-            404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
-                "description": "A transition or stored plan approval signature is missing or invalid.",
-                "description": "The authenticated caller scope or a required transition signature is invalid.",
-            },
-            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, missing plan binding, or missing exact action."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale plan or RoE manifest hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event or stored manifest, mismatched engagement ID, missing plan or RoE binding, or missing exact action."},
         },
     )
     def transition(
@@ -464,17 +405,13 @@ def create_app(
     ) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
-        Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
-        requires a trusted human signature, including manual reset after a halt.
-        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
-        Entry to ROE_LOCKED and COMPLETED_ARCHIVED requires a trusted human
-        signature, including manual reset after a halt. Entry to
-        CONTROLLED_VALIDATION remains fail-closed with TRANSITION_UNAVAILABLE.
-        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Every human-attributed event requires its trusted operator signature.
         AI_AGENT and SYSTEM events require a bearer identity scoped to the exact
         actor, engagement, and edge. Entry to ROE_LOCKED, CONTROLLED_VALIDATION,
         and COMPLETED_ARCHIVED remains human-only, including reset after a halt.
+        Entry to CONTROLLED_VALIDATION remains fail-closed with
+        TRANSITION_UNAVAILABLE while active validation is paused (ADR-0021).
+        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Entry to CONTROLLED_VALIDATION also binds the approval to the stored
         plan in this engagement via approved_plan_id and approved_plan_hash.
         Applied transition event IDs cannot be reused within an engagement.
@@ -496,7 +433,6 @@ def create_app(
                 require_review_transition(event, keys)
                 authenticate_killswitch(request, bearer)
             require_engagement_id(id, event)
-            return stop_engagement(id, resources, request, bearer)
             return stop_engagement(id, resources)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)

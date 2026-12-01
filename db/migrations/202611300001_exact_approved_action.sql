@@ -16,6 +16,12 @@ ALTER TABLE validation_plans ADD COLUMN approved_action jsonb CHECK (approved_ac
     AND jsonb_typeof(approved_action -> 'nonce') = 'string'
 ) IS TRUE);
 
+-- An approval nonce is global: an operator's signature over one canonical action
+-- cannot be copied into a second plan row (carried over from PR #9's binding).
+CREATE UNIQUE INDEX validation_plans_action_nonce_idx
+    ON validation_plans ((approved_action ->> 'nonce'))
+    WHERE approved_action IS NOT NULL;
+
 CREATE FUNCTION reject_approved_plan_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

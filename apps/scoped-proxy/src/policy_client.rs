@@ -35,9 +35,6 @@ pub enum EvaluationError {
     Unavailable,
 }
 
-pub struct ApprovedPlanBinding {
-    pub id: Uuid,
-    pub digest: String,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub id: Uuid,
@@ -120,26 +117,13 @@ impl BoundManifest {
     }
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
-pub struct PolicyHeader {
-    pub name: String,
-    pub value_hex: String,
-}
-
 #[derive(Serialize)]
 pub struct PolicyRequest<'a> {
     pub method: &'a str,
-    pub scheme: &'a str,
-    pub authority: &'a str,
     pub host: &'a str,
     pub ip: IpAddr,
     pub path: &'a str,
-    pub path_and_query: &'a str,
-    pub headers: &'a [PolicyHeader],
-    pub body_sha256: &'a str,
     pub ts: &'a str,
-    pub approved_plan_id: Uuid,
-    pub approved_plan_hash: &'a str,
     pub scheme: &'a str,
     pub authority: &'a str,
     pub path_and_query: &'a str,
@@ -174,6 +158,28 @@ fn service_origin(value: &str) -> Result<Url, &'static str> {
         return Err("expected an HTTP(S) service origin");
     }
     Ok(url)
+}
+
+/// Map an M2 admission-authority status to the shared fail-closed outcome:
+/// 423 (ADR-0021 pause) and a confirmed unknown engagement are precondition
+/// failures; every other non-200 answer is unavailable.
+async fn admission_response(response: Response) -> Result<Response, StateError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Missing {
+        reason: String,
+    }
+    match response.status() {
+        StatusCode::OK => Ok(response),
+        StatusCode::LOCKED => Err(StateError::PreconditionFailed),
+        StatusCode::NOT_FOUND => match read_json::<Missing>(response).await {
+            Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
+                Err(StateError::PreconditionFailed)
+            }
+            _ => Err(StateError::Unavailable),
+        },
+        _ => Err(StateError::Unavailable),
+    }
 }
 
 async fn read_json<T: DeserializeOwned>(mut response: Response) -> Option<T> {
@@ -414,8 +420,15 @@ impl PolicyClient {
     }
 
     /// Check invariant 3 and bind every post-lock admission to M2's active RoE.
-    /// CONTROLLED_VALIDATION stays closed until the active-validation pause is
-    /// removed by a separately reviewed architecture change.
+    ///
+    /// ADR-0021 (temporary pause): M2's validation-admission authority is read
+    /// first and its 423 denies every admission, so no digest lookup happens
+    /// while the pause is in force. ADR-0021 (active RoE manifest binding): when
+    /// admission is open, the authenticated M2 authority must also report the
+    /// same state and exactly this workspace's provisioned manifest digest.
+    /// A matching CONTROLLED_VALIDATION digest is not hard-coded as a third
+    /// pause here: validation-admission already pauses the listener and the
+    /// final pre-origin check, and M2 rejects entry to CONTROLLED_VALIDATION.
     pub async fn check_state(
         &self,
         id: Uuid,
@@ -425,22 +438,60 @@ impl PolicyClient {
         #[serde(deny_unknown_fields)]
         struct StateResponse {
             state: String,
-            roe_manifest_hash: Option<String>,
             #[serde(rename = "approval")]
             _approval: Option<serde_json::Value>,
         }
+        let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/validation-admission"));
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| StateError::Unavailable)?;
+        let state: StateResponse = read_json(admission_response(response).await?)
+            .await
+            .ok_or(StateError::Unavailable)?;
+        match state.state.as_str() {
+            "INIT_SCOPING" | "HALTED_KILLSWITCH" | "COMPLETED_ARCHIVED" => {
+                return Err(StateError::PreconditionFailed);
+            }
+            "ROE_LOCKED"
+            | "DISCOVERY_PASSIVE"
+            | "ANALYTICAL_TRIAGE"
+            | "AWAITING_HITL_GATE"
+            | "CONTROLLED_VALIDATION"
+            | "EVIDENCE_VERIFICATION"
+            | "REMEDIATION_SYNTHESIS"
+            | "RETEST_VERIFICATION" => (),
+            _ => return Err(StateError::Unavailable),
+        }
+        self.check_manifest_authority(id, &state.state, expected_manifest_hash)
+            .await
+    }
+
+    /// Compare the authenticated M2 authority with the provisioned workspace
+    /// digest. Any absent, null, stale, malformed, or mismatched value fails
+    /// closed before M3 is asked for a reservation.
+    async fn check_manifest_authority(
+        &self,
+        id: Uuid,
+        admitted_state: &str,
+        expected_manifest_hash: Option<&str>,
+    ) -> Result<(), StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Missing {
-            reason: String,
+        struct AuthorityResponse {
+            state: String,
+            roe_manifest_hash: Option<String>,
         }
-        let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/authority"));
+        let expected = expected_manifest_hash.ok_or(StateError::Unavailable)?;
         let authorization = self
             .audit_authorization
             .as_ref()
             .ok_or(StateError::Unavailable)?;
-        url.set_path(&format!("/engagements/{id}/validation-admission"));
+        let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/authority"));
         let response = self
             .http
             .get(url)
@@ -448,81 +499,19 @@ impl PolicyClient {
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
-        match response.status() {
-            StatusCode::OK => (),
-            StatusCode::LOCKED => return Err(StateError::PreconditionFailed),
-            StatusCode::NOT_FOUND => {
-                return match read_json::<Missing>(response).await {
-                    Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
-                        Err(StateError::PreconditionFailed)
-                    }
-                    _ => Err(StateError::Unavailable),
-                };
-            }
-            _ => return Err(StateError::Unavailable),
-        }
-        let state: StateResponse = read_json(response).await.ok_or(StateError::Unavailable)?;
-        match state.state.as_str() {
-            "INIT_SCOPING" | "HALTED_KILLSWITCH" | "COMPLETED_ARCHIVED" => {
-                Err(StateError::PreconditionFailed)
-            }
-            "ROE_LOCKED"
-            | "DISCOVERY_PASSIVE"
-            | "ANALYTICAL_TRIAGE"
-            | "AWAITING_HITL_GATE"
-            | "EVIDENCE_VERIFICATION"
-            | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION"
-                if expected_manifest_hash.is_some()
-                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
-            {
-                Ok(())
-            }
-            "CONTROLLED_VALIDATION"
-                if expected_manifest_hash.is_some()
-                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
-            {
-                Err(StateError::PreconditionFailed)
-            }
-            "ROE_LOCKED"
-            | "DISCOVERY_PASSIVE"
-            | "ANALYTICAL_TRIAGE"
-            | "AWAITING_HITL_GATE"
-            | "CONTROLLED_VALIDATION"
-            | "EVIDENCE_VERIFICATION"
-            | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION"
-                if expected_manifest_hash.is_some()
-                    && expected_manifest_hash == state.roe_manifest_hash.as_deref() =>
-            {
-                Ok(())
-            }
-            "ROE_LOCKED"
-            | "DISCOVERY_PASSIVE"
-            | "ANALYTICAL_TRIAGE"
-            | "AWAITING_HITL_GATE"
-            | "CONTROLLED_VALIDATION"
-            | "EVIDENCE_VERIFICATION"
-            | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION" => Err(StateError::Unavailable),
-            _ => Err(StateError::Unavailable),
+        let authority: AuthorityResponse = read_json(admission_response(response).await?)
+            .await
+            .ok_or(StateError::Unavailable)?;
+        if authority.state == admitted_state
+            && valid_sha256(expected)
+            && authority.roe_manifest_hash.as_deref() == Some(expected)
+        {
+            Ok(())
+        } else {
+            Err(StateError::Unavailable)
         }
     }
 
-    /// Resolve the plan selected by the current signed validation transition.
-    /// M3 independently resolves and compares the same binding before reserving.
-    pub async fn active_plan(&self, id: Uuid) -> Result<ApprovedPlanBinding, StateError> {
-        #[derive(Deserialize)]
-        struct ActivePlan {
-            plan: Plan,
-            approved_plan_hash: String,
-        }
-        #[derive(Deserialize)]
-        struct Plan {
-            id: Uuid,
-        }
-        let mut url = self.orchestrator.clone();
-        url.set_path(&format!("/engagements/{id}/active-plan"));
     /// Read the durable M2 state together with its halt/reset ledger epoch.
     /// Missing, duplicated, or malformed epoch metadata cannot authorize egress.
     pub async fn control_state(&self, id: Uuid) -> Result<ControlState, StateError> {
@@ -544,26 +533,6 @@ impl PolicyClient {
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
-        match response.status() {
-            StatusCode::OK => (),
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
-                return Err(StateError::PreconditionFailed);
-            }
-            _ => return Err(StateError::Unavailable),
-        }
-        let active: ActivePlan = read_json(response).await.ok_or(StateError::Unavailable)?;
-        if active.approved_plan_hash.len() != 64
-            || !active
-                .approved_plan_hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(StateError::Unavailable);
-        }
-        Ok(ApprovedPlanBinding {
-            id: active.plan.id,
-            digest: active.approved_plan_hash,
-        })
         if response.status() == StatusCode::LOCKED {
             return Err(StateError::PreconditionFailed);
         }
@@ -622,14 +591,13 @@ impl PolicyClient {
         id: Uuid,
         expected: &Reservation,
     ) -> Result<(), StateError> {
-        let control = self.control_state(id).await?;
+        // ADR-0021 pause: the final pre-origin check reads the validation-admission
+        // authority, never the ordinary state endpoint, and also binds the exact plan.
+        let control = self.read_control(id, "validation-admission").await?;
         if control.state == "CONTROLLED_VALIDATION"
             && control.killswitch_epoch == expected.killswitch_epoch
             && control.approval.as_ref() == Some(&expected.plan)
         {
-    pub async fn check_epoch(&self, id: Uuid, expected: u64) -> Result<(), StateError> {
-        let control = self.read_control(id, "validation-admission").await?;
-        if control.state == "CONTROLLED_VALIDATION" && control.killswitch_epoch == expected {
             Ok(())
         } else {
             Err(StateError::PreconditionFailed)
@@ -745,7 +713,8 @@ impl PolicyClient {
         let response_plan_hash = plan_hashes
             .next()
             .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_sha256(value));
+            .filter(|value| valid_sha256(value))
+            .map(str::to_owned);
         let duplicate_plan_hash = plan_hashes.next().is_some();
         let decision: Decision = read_json(response)
             .await
@@ -757,8 +726,7 @@ impl PolicyClient {
             let event_id = Uuid::new_v4();
             let payload = serde_json::json!({
                 "reason": decision.reason, "method": request.method, "host": request.host,
-                "manifest_hash": manifest.digest, "approved_plan_id": request.approved_plan_id,
-                "approved_plan_hash": request.approved_plan_hash,
+                "manifest_hash": manifest.digest
             });
             if let Err(error) = self
                 .audit_event(manifest.engagement_id, event_id, "POLICY_DENIED", payload)
@@ -774,7 +742,7 @@ impl PolicyClient {
             || duplicate_plan_id
             || duplicate_plan_hash
             || response_plan_id != Some(plan.id)
-            || response_plan_hash != Some(plan.hash.as_str())
+            || response_plan_hash.as_deref() != Some(plan.hash.as_str())
         {
             return Err(EvaluationError::Unavailable);
         }

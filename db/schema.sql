@@ -91,9 +91,6 @@ CREATE TABLE validation_plans (
     engagement_id uuid NOT NULL REFERENCES engagements (id),
     id text NOT NULL CHECK (id <> ''),
     blast_radius blast_radius NOT NULL,
-    -- Null only for legacy/proposed rows, which M2 refuses to activate.
-    approved_action jsonb,
-    action_digest char(64) CHECK (action_digest ~ '^[0-9a-f]{64}$'),
     approved_action jsonb CHECK (approved_action IS NULL OR (
         jsonb_typeof(approved_action) = 'object'
         AND approved_action - ARRAY[
@@ -114,20 +111,12 @@ CREATE TABLE validation_plans (
     approver_sig ed25519_signature,
     second_approver_sig ed25519_signature,
     PRIMARY KEY (engagement_id, id),
-    CHECK ((approved_action IS NULL) = (action_digest IS NULL)),
-    CHECK (approved_action IS NULL OR (
-        jsonb_typeof(approved_action) = 'object' AND approver_sig IS NOT NULL
-    ) IS TRUE),
     CHECK (blast_radius <> 'DESTRUCTIVE' OR (
         approver_sig IS NOT NULL AND second_approver_sig IS NOT NULL
         AND approver_sig ->> 'signer_id' <> second_approver_sig ->> 'signer_id'
         AND approver_sig ->> 'signature' <> second_approver_sig ->> 'signature'
     ))
 );
-
-CREATE UNIQUE INDEX validation_plans_action_nonce_idx
-    ON validation_plans ((approved_action ->> 'nonce'))
-    WHERE approved_action IS NOT NULL;
 
 CREATE TABLE attack_chains (
     engagement_id uuid NOT NULL REFERENCES engagements (id),
@@ -164,48 +153,6 @@ CREATE TRIGGER audit_log_append_only
 BEFORE UPDATE OR DELETE OR TRUNCATE ON immutable_audit_log
 FOR EACH STATEMENT EXECUTE FUNCTION reject_audit_log_mutation();
 
-CREATE FUNCTION reject_approved_plan_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM immutable_audit_log
-        WHERE engagement_id = OLD.engagement_id
-          AND payload->>'to_state' = 'CONTROLLED_VALIDATION'
-          AND payload->>'approved_plan_id' = OLD.id
-    ) THEN
-        RAISE EXCEPTION 'an approved validation plan is immutable (%)', TG_OP
-            USING ERRCODE = '55000';
-    END IF;
-    IF TG_OP = 'DELETE' THEN
-        RETURN OLD;
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER approved_plan_immutable
-BEFORE UPDATE OR DELETE ON validation_plans
-FOR EACH ROW EXECUTE FUNCTION reject_approved_plan_mutation();
-
-CREATE FUNCTION reject_validation_plan_truncate() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM validation_plans AS p
-        JOIN immutable_audit_log AS l ON l.engagement_id = p.engagement_id
-        WHERE l.payload->>'to_state' = 'CONTROLLED_VALIDATION'
-          AND l.payload->>'approved_plan_id' = p.id
-    ) THEN
-        RAISE EXCEPTION 'validation plans containing approvals cannot be truncated'
-            USING ERRCODE = '55000';
-    END IF;
-    RETURN NULL;
-END;
-$$;
-
-CREATE TRIGGER validation_plan_no_truncate
-BEFORE TRUNCATE ON validation_plans
-FOR EACH STATEMENT EXECUTE FUNCTION reject_validation_plan_truncate();
 CREATE TABLE finding_evidence_receipts (
     engagement_id uuid NOT NULL,
     finding_id text NOT NULL,
@@ -338,9 +285,6 @@ BEGIN
     IF NEW.status <> 'HYPOTHESIS' THEN
         EXECUTE format(
             'SELECT EXISTS (SELECT 1 FROM %I.finding_evidence_receipts AS receipt
-             WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
-               AND receipt.sha256::text = $3 AND receipt.record_hash::text = $4)',
-            TG_TABLE_SCHEMA
              JOIN %I.verified_finding_evidence AS link
                USING (engagement_id, finding_id, sha256, ledger_seq_id, record_hash)
              WHERE receipt.engagement_id = $1 AND receipt.finding_id = $2
@@ -365,6 +309,31 @@ BEGIN
 END;
 $$;
 
+-- An approval nonce is global: an operator's signature over one canonical action
+-- cannot be copied into a second plan row (carried over from PR #9's binding).
+CREATE UNIQUE INDEX validation_plans_action_nonce_idx
+    ON validation_plans ((approved_action ->> 'nonce'))
+    WHERE approved_action IS NOT NULL;
+
+CREATE FUNCTION reject_approved_plan_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM immutable_audit_log
+        WHERE engagement_id = OLD.engagement_id
+          AND payload->>'to_state' = 'CONTROLLED_VALIDATION'
+          AND payload->>'approved_plan_id' = OLD.id
+    ) THEN
+        RAISE EXCEPTION 'an approved validation plan is immutable (%)', TG_OP
+            USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 CREATE TRIGGER finding_status_guard
 BEFORE INSERT OR UPDATE OF status, status_event_id ON findings
 FOR EACH ROW EXECUTE FUNCTION enforce_finding_status_change();
@@ -373,3 +342,27 @@ REVOKE UPDATE (status, status_event_id) ON findings FROM PUBLIC;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON finding_evidence_receipts FROM PUBLIC;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON finding_status_history FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION enforce_finding_status_change() FROM PUBLIC;
+
+CREATE TRIGGER approved_plan_immutable
+BEFORE UPDATE OR DELETE ON validation_plans
+FOR EACH ROW EXECUTE FUNCTION reject_approved_plan_mutation();
+
+CREATE FUNCTION reject_validation_plan_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM validation_plans AS p
+        JOIN immutable_audit_log AS l ON l.engagement_id = p.engagement_id
+        WHERE l.payload->>'to_state' = 'CONTROLLED_VALIDATION'
+          AND l.payload->>'approved_plan_id' = p.id
+    ) THEN
+        RAISE EXCEPTION 'validation plans containing approvals cannot be truncated'
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER validation_plan_no_truncate
+BEFORE TRUNCATE ON validation_plans
+FOR EACH STATEMENT EXECUTE FUNCTION reject_validation_plan_truncate();
