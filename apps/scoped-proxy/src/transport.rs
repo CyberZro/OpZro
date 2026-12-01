@@ -41,9 +41,7 @@ use crate::{
     delivery::Outbox,
     deny,
     evidence_client::EvidenceClient,
-    policy_client::{
-        BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest,
-    },
+    policy_client::{BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest},
     stop_response,
 };
 
@@ -375,6 +373,11 @@ impl Transport {
     pub fn engagements(&self) -> Vec<Uuid> {
         self.workspaces.keys().copied().collect()
     }
+    pub fn manifest_digest(&self, id: Uuid) -> Option<&str> {
+        self.workspaces
+            .get(&id)
+            .map(|workspace| workspace.manifest.digest())
+    }
 
     /// State has already been checked by the listener; TLS inner requests use
     /// the same listener precheck before invoking this method.
@@ -419,7 +422,10 @@ impl Transport {
             let state = tokio::select! {
                 biased;
                 () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
-                result = Timing::measure_work(&timing, self.policy.check_state(id)) => result,
+                result = Timing::measure_work(
+                    &timing,
+                    self.policy.check_state(id, self.manifest_digest(id)),
+                ) => result,
             };
             Timing::record(&timing, "state", phase_started);
             match state {
@@ -551,6 +557,29 @@ impl Transport {
             .is_some_and(|outbox| outbox.admission_blocked(id))
         {
             return deny(StatusCode::SERVICE_UNAVAILABLE, "OUTBOX_UNAVAILABLE");
+        }
+        // Recheck M2 immediately before asking M3 to reserve capacity. The
+        // listener check can become stale while a request body or DNS answer is
+        // pending. The validation-admission pause (ADR-0021) and the exact
+        // provisioned manifest digest are both re-proved here.
+        let phase_started = Instant::now();
+        let state = tokio::select! {
+            biased;
+            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
+            result = Timing::measure_work(
+                &timing,
+                self.policy.check_state(id, Some(workspace.manifest.digest())),
+            ) => result,
+        };
+        Timing::record(&timing, "state", phase_started);
+        match state {
+            Ok(()) => (),
+            Err(crate::policy_client::StateError::PreconditionFailed) => {
+                return deny(StatusCode::PRECONDITION_FAILED, "PRECONDITION_FAILED");
+            }
+            Err(crate::policy_client::StateError::Unavailable) => {
+                return deny(StatusCode::SERVICE_UNAVAILABLE, "STATE_UNAVAILABLE");
+            }
         }
         let timestamp = OffsetDateTime::now_utc()
             .format(&Rfc3339)
@@ -1165,9 +1194,10 @@ fn exact_request_digest(
         "path_and_query": path_and_query,
         "scheme": scheme,
     });
-    format!("{:x}", Sha256::digest(
-        serde_json::to_vec(&envelope).expect("bounded request envelope serializes")
-    ))
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&envelope).expect("bounded request envelope serializes"))
+    )
 }
 fn record_headers_hex(headers: &HeaderMap) -> Value {
     json!(
@@ -1241,7 +1271,12 @@ mod tests {
         }];
         let body = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let digest = exact_request_digest(
-            "https", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+            "https",
+            "api.example.com:443",
+            "POST",
+            "/validate?case=1",
+            &headers,
+            body,
         );
         assert_eq!(
             digest,
@@ -1249,22 +1284,51 @@ mod tests {
         );
         for changed in [
             exact_request_digest(
-                "http", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+                "http",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=1",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:8443", "POST", "/validate?case=1", &headers, body,
+                "https",
+                "api.example.com:8443",
+                "POST",
+                "/validate?case=1",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "PUT", "/validate?case=1", &headers, body,
+                "https",
+                "api.example.com:443",
+                "PUT",
+                "/validate?case=1",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "POST", "/validate?case=2", &headers, body,
+                "https",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=2",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "POST", "/validate?case=1", &[], body,
+                "https",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=1",
+                &[],
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "POST", "/validate?case=1", &headers,
+                "https",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=1",
+                &headers,
                 &"11".repeat(32),
             ),
         ] {
@@ -1281,9 +1345,18 @@ mod tests {
         assert_eq!(
             canonical_headers(&headers),
             vec![
-                PolicyHeader { name: "x-alpha".into(), value_hex: "73616665".into() },
-                PolicyHeader { name: "x-zeta".into(), value_hex: "6669727374".into() },
-                PolicyHeader { name: "x-zeta".into(), value_hex: "7365636f6e64".into() },
+                PolicyHeader {
+                    name: "x-alpha".into(),
+                    value_hex: "73616665".into()
+                },
+                PolicyHeader {
+                    name: "x-zeta".into(),
+                    value_hex: "6669727374".into()
+                },
+                PolicyHeader {
+                    name: "x-zeta".into(),
+                    value_hex: "7365636f6e64".into()
+                },
             ]
         );
     }

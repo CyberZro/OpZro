@@ -50,14 +50,25 @@ settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
 never sent as an unauthenticated policy request. A missing or invalid workspace
 fails closed.
 
+Every admission first reads M2's `validation-admission` authority. Under the
+ADR-0021 temporary pause it answers 423 for every engagement, and M4 refuses
+both HTTP and CONNECT with 412 before contacting M3 or an origin. When admission
+is open, M4 additionally reads the authenticated M2 `authority` endpoint with
+`M4_AUDIT_TOKEN` and requires the same state together with exactly the
+workspace's provisioned manifest digest (ADR-0021 active RoE manifest binding).
+An absent, null, stale, malformed, or mismatched digest fails closed. M4 repeats
+this check immediately before asking M3 to reserve capacity, so a stale listener
+decision cannot create a policy reservation or an origin connection.
+
 For active validation, M4 resolves M2's current hash-bound plan after the request
 body is bounded. It canonicalizes the actual scheme, normalized authority with
 explicit port, method, raw path and query, sorted end-to-end caller headers, and
 body SHA-256. M3 receives those fields plus the plan ID and row hash and denies
 any difference from the human-approved action before reservation. Transport-only
 headers are excluded because M4 removes or deterministically regenerates them.
-Immediately before origin work, M4 requires M2 to return the same plan identity
-and the reservation's killswitch epoch, closing state-cycle races.
+Immediately before origin work, M4 reads `validation-admission` again and
+requires the same plan identity and the reservation's killswitch epoch, closing
+state-cycle races.
 
 Plain HTTP uses absolute-form request targets. CONNECT requires an explicit
 host and port; decrypted requests stay bound to that authority and engagement.

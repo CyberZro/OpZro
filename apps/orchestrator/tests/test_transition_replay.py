@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from ledger import GENESIS_HASH, get_state, hash_record, read_ledger, record_review_transition
 from main import create_app
+from roe_helpers import seed_manifest
 
 
 @pytest.fixture(scope="module")
@@ -24,12 +25,14 @@ def urls() -> tuple[str, str]:
 
 
 def signed_lock(
-    engagement: UUID, source: EngagementState, key: Ed25519PrivateKey, event_id: str | None = None,
+    engagement: UUID, source: EngagementState, key: Ed25519PrivateKey, roe_hash: str,
+    event_id: str | None = None,
 ) -> TransitionEvent:
     event = TransitionEvent(
         event_id=event_id or str(uuid4()), engagement_id=str(engagement), from_state=source,
         to_state=EngagementState.ROE_LOCKED, actor_type=ActorType.HUMAN_OPERATOR,
         actor_id="reset-operator", occurred_at=datetime.now(timezone.utc),
+        roe_manifest_hash=roe_hash,
     )
     return event.model_copy(update={"hitl_signature": Ed25519Signature(
         signer_id=event.actor_id, signature=key.sign(event.canonical_envelope()).hex(),
@@ -42,6 +45,7 @@ def test_signed_reset_replay_after_another_halt_has_no_writes(urls: tuple[str, s
     key = Ed25519PrivateKey.generate()
     with psycopg.connect(database) as conn:
         conn.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        roe_hash = seed_manifest(conn, engagement)
     app = create_app(database_url=database, redis_url=redis,
                      trusted_public_keys={"reset-operator": key.public_key()},
                      operator_killswitch_token="test-operator-killswitch")
@@ -49,7 +53,7 @@ def test_signed_reset_replay_after_another_halt_has_no_writes(urls: tuple[str, s
         path = f"/engagements/{engagement}"
         stop_headers = {"Authorization": "Bearer test-operator-killswitch"}
         assert client.post(f"{path}/killswitch", headers=stop_headers).status_code == 200
-        event = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key)
+        event = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key, roe_hash)
         assert client.post(f"{path}/transition", json=event.model_dump(mode="json")).status_code == 200
         assert client.post(f"{path}/killswitch", headers=stop_headers).status_code == 200
         before = read_ledger(reader, engagement, 0)
@@ -62,7 +66,7 @@ def test_signed_reset_replay_after_another_halt_has_no_writes(urls: tuple[str, s
         assert get_state(reader, engagement) == EngagementState.HALTED_KILLSWITCH
         assert read_ledger(reader, engagement, 0) == before
 
-        fresh = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key)
+        fresh = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key, roe_hash)
         accepted = client.post(f"{path}/transition", json=fresh.model_dump(mode="json"))
         assert accepted.status_code == 200, accepted.text
         assert get_state(reader, engagement) == EngagementState.ROE_LOCKED
@@ -80,6 +84,7 @@ def test_transition_ids_are_engagement_scoped_and_separate_from_audit_ids(urls: 
     key = Ed25519PrivateKey.generate()
     with psycopg.connect(database) as conn, conn.cursor() as cursor:
         cursor.executemany("INSERT INTO engagements (id) VALUES (%s)", [(eid,) for eid in engagements])
+        roe_hashes = {eid: seed_manifest(conn, eid) for eid in engagements}
     app = create_app(database_url=database, redis_url=redis,
                      trusted_public_keys={"reset-operator": key.public_key()}, m4_audit_token="test-m4")
     with TestClient(app) as client:
@@ -90,7 +95,9 @@ def test_transition_ids_are_engagement_scoped_and_separate_from_audit_ids(urls: 
         )
         assert audit.status_code == 201, audit.text
         for engagement in engagements:
-            event = signed_lock(engagement, EngagementState.INIT_SCOPING, key, str(event_id))
+            event = signed_lock(
+                engagement, EngagementState.INIT_SCOPING, key, roe_hashes[engagement], str(event_id),
+            )
             result = client.post(f"/engagements/{engagement}/transition", json=event.model_dump(mode="json"))
             assert result.status_code == 200, result.text
     with psycopg.connect(database) as reader:
@@ -103,10 +110,11 @@ def test_failed_journal_append_does_not_consume_transition_id(urls: tuple[str, s
     database, _ = urls
     engagement = uuid4()
     key = Ed25519PrivateKey.generate()
-    event = signed_lock(engagement, EngagementState.INIT_SCOPING, key)
-    trusted = {event.actor_id: key.public_key()}
     with psycopg.connect(database, autocommit=True) as conn:
         conn.execute("INSERT INTO engagements (id) VALUES (%s)", (engagement,))
+        roe_hash = seed_manifest(conn, engagement)
+        event = signed_lock(engagement, EngagementState.INIT_SCOPING, key, roe_hash)
+        trusted = {event.actor_id: key.public_key()}
         # Shadow the journal only in this session and force the atomic CTE to fail.
         conn.execute(
             """CREATE TEMP TABLE immutable_audit_log (

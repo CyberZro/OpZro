@@ -13,7 +13,7 @@ use policy_client::{
     BoundManifest, EvaluationError, PlanBinding, PolicyClient, PolicyRequest, Reservation,
     StateError,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use tokio::{net::TcpListener, sync::mpsc};
@@ -24,6 +24,10 @@ const RECEIPT: &str = "301a8a70-da65-4c3a-a8e9-b1483cd3bd81";
 const M4_TOKEN: &str = "loopback-test-only";
 const PLAN_ID: &str = "bf5af540-147a-4976-844b-3f2b3ce5e4fd";
 const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
+const MISMATCH: &str = concat!(
+    "00000000000000000000000000000000",
+    "00000000000000000000000000000000",
+);
 
 #[tokio::test]
 async fn records_policy_denial_for_the_bound_engagement() {
@@ -107,8 +111,11 @@ async fn service(
                 let call = Received {
                     method: parts.method,
                     path: parts.uri.to_string(),
-                    authorization: parts.headers.get(hyper::header::AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok()).map(str::to_owned),
+                    authorization: parts
+                        .headers
+                        .get(hyper::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
                     body: body.collect().await.unwrap().to_bytes(),
                 };
                 let _ = tx.send(call).await;
@@ -119,6 +126,61 @@ async fn service(
             .keep_alive(false)
             .serve_connection(TokioIo::new(socket), serve)
             .await;
+    });
+    (origin, rx)
+}
+
+/// Serve every connection, answering by the request path's final segment.
+async fn routed_service(
+    routes: Vec<(&'static str, StatusCode, String)>,
+) -> (String, mpsc::UnboundedReceiver<Received>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let routes = std::sync::Arc::new(routes);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                let serve = service_fn(move |req: Request<Incoming>| {
+                    let tx = tx.clone();
+                    let routes = routes.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let path = parts.uri.path().to_owned();
+                        let (status, body_text) = routes
+                            .iter()
+                            .find(|(suffix, _, _)| path.ends_with(suffix))
+                            .map(|(_, status, body)| (*status, body.clone()))
+                            .unwrap_or((StatusCode::NOT_FOUND, String::new()));
+                        let _ = tx.send(Received {
+                            method: parts.method,
+                            path,
+                            authorization: parts
+                                .headers
+                                .get(hyper::header::AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                            body: body.collect().await.unwrap().to_bytes(),
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .header("X-Killswitch-Epoch", "0")
+                                .body(Full::new(Bytes::from(body_text)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), serve)
+                    .await;
+            });
+        }
     });
     (origin, rx)
 }
@@ -181,7 +243,10 @@ async fn sends_exact_evaluation_and_returns_reservation() {
     let call = calls.recv().await.unwrap();
     assert_eq!(call.method, hyper::Method::POST);
     assert_eq!(call.path, "/evaluate");
-    assert_eq!(call.authorization.as_deref(), Some("Bearer loopback-test-only"));
+    assert_eq!(
+        call.authorization.as_deref(),
+        Some("Bearer loopback-test-only")
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&call.body).unwrap(),
         json!({
@@ -286,29 +351,233 @@ async fn rejects_evaluation_without_m4_credential_before_network() {
 
 #[tokio::test]
 async fn gates_before_lock_and_after_halt_or_closure() {
-    for (state, expected) in [
-        ("INIT_SCOPING", Err(StateError::PreconditionFailed)),
-        ("HALTED_KILLSWITCH", Err(StateError::PreconditionFailed)),
-        ("COMPLETED_ARCHIVED", Err(StateError::PreconditionFailed)),
-        ("ROE_LOCKED", Ok(())),
-        ("CONTROLLED_VALIDATION", Ok(())),
-        ("UNKNOWN", Err(StateError::Unavailable)),
-    ] {
-        let (origin, mut calls) =
-            service(StatusCode::OK, json!({"state":state}).to_string(), &[]).await;
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+    let (digest, _) = fixture_manifest();
+    let other = || Some(("HALTED_KILLSWITCH", json!(digest)));
+    let matching = |state: &'static str| Some((state, json!(digest)));
+    // (validation-admission state, authority answer, provisioned digest, expected)
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(
+        &str,
+        Option<(&str, Value)>,
+        Option<&str>,
+        Result<(), StateError>,
+    )> = vec![
+        (
+            "INIT_SCOPING",
+            None,
+            Some(digest.as_str()),
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "HALTED_KILLSWITCH",
+            None,
+            Some(digest.as_str()),
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "COMPLETED_ARCHIVED",
+            None,
+            Some(digest.as_str()),
+            Err(StateError::PreconditionFailed),
+        ),
+        (
+            "UNKNOWN",
+            None,
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        ("ROE_LOCKED", None, None, Err(StateError::Unavailable)),
+        (
+            "ROE_LOCKED",
+            matching("ROE_LOCKED"),
+            Some(digest.as_str()),
+            Ok(()),
+        ),
+        (
+            "EVIDENCE_VERIFICATION",
+            matching("EVIDENCE_VERIFICATION"),
+            Some(digest.as_str()),
+            Ok(()),
+        ),
+        // ADR-0021: the validation-admission authority is the pause; a matching
+        // digest is a necessary, not a sufficient, condition for admission.
+        (
+            "CONTROLLED_VALIDATION",
+            matching("CONTROLLED_VALIDATION"),
+            Some(digest.as_str()),
+            Ok(()),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            Some(("CONTROLLED_VALIDATION", json!(MISMATCH))),
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            Some(("CONTROLLED_VALIDATION", Value::Null)),
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            Some(("CONTROLLED_VALIDATION", json!("ABC"))),
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            other(),
+            Some(digest.as_str()),
+            Err(StateError::Unavailable),
+        ),
+        (
+            "CONTROLLED_VALIDATION",
+            matching("CONTROLLED_VALIDATION"),
+            Some(MISMATCH),
+            Err(StateError::Unavailable),
+        ),
+    ];
+    for (state, authority, local_hash, expected) in cases {
+        let authority_body = authority
+            .as_ref()
+            .map_or_else(String::new, |(state, hash)| {
+                json!({"state":state,"roe_manifest_hash":hash}).to_string()
+            });
+        let (origin, mut calls) = routed_service(vec![
+            (
+                "/validation-admission",
+                StatusCode::OK,
+                json!({"state":state}).to_string(),
+            ),
+            ("/authority", StatusCode::OK, authority_body),
+        ])
+        .await;
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_audit_token(M4_TOKEN)
+            .unwrap();
         assert_eq!(
-            client.check_state(Uuid::parse_str(ID).unwrap()).await,
-            expected
+            client
+                .check_state(Uuid::parse_str(ID).unwrap(), local_hash)
+                .await,
+            expected,
+            "{state} {authority:?} {local_hash:?}"
         );
-        let call = calls.recv().await.unwrap();
-        assert_eq!(call.method, hyper::Method::GET);
-        assert_eq!(call.path, format!("/engagements/{ID}/validation-admission"));
+        let admission = calls.recv().await.unwrap();
+        assert_eq!(admission.method, hyper::Method::GET);
+        assert_eq!(
+            admission.path,
+            format!("/engagements/{ID}/validation-admission")
+        );
+        assert_eq!(admission.authorization, None);
+        if authority.is_some() && local_hash.is_some() {
+            let call = calls.recv().await.unwrap();
+            assert_eq!(call.method, hyper::Method::GET);
+            assert_eq!(call.path, format!("/engagements/{ID}/authority"));
+            assert_eq!(
+                call.authorization.as_deref(),
+                Some("Bearer loopback-test-only")
+            );
+        }
+        assert!(
+            calls.try_recv().is_err(),
+            "unexpected extra authority request"
+        );
     }
 }
 
 #[tokio::test]
+async fn paused_admission_wins_before_any_manifest_authority_request() {
+    let (digest, _) = fixture_manifest();
+    let (origin, mut calls) = routed_service(vec![
+        ("/validation-admission", StatusCode::LOCKED, String::new()),
+        (
+            "/authority",
+            StatusCode::OK,
+            json!({"state":"CONTROLLED_VALIDATION","roe_manifest_hash":digest}).to_string(),
+        ),
+    ])
+    .await;
+    let client = PolicyClient::new(&origin, &origin)
+        .unwrap()
+        .with_audit_token(M4_TOKEN)
+        .unwrap();
+    assert_eq!(
+        client
+            .check_state(Uuid::parse_str(ID).unwrap(), Some(&digest))
+            .await,
+        Err(StateError::PreconditionFailed)
+    );
+    assert_eq!(
+        calls.recv().await.unwrap().path,
+        format!("/engagements/{ID}/validation-admission")
+    );
+    assert!(calls.try_recv().is_err(), "authority was read while paused");
+}
+
+#[tokio::test]
+async fn manifest_authority_failures_fail_closed() {
+    let (digest, _) = fixture_manifest();
+    for (status, body, expected) in [
+        (
+            StatusCode::UNAUTHORIZED,
+            String::new(),
+            StateError::Unavailable,
+        ),
+        (
+            StatusCode::LOCKED,
+            String::new(),
+            StateError::PreconditionFailed,
+        ),
+        (
+            StatusCode::OK,
+            json!({"state":"ROE_LOCKED","roe_manifest_hash":digest,"extra":1}).to_string(),
+            StateError::Unavailable,
+        ),
+        (StatusCode::OK, "{".into(), StateError::Unavailable),
+    ] {
+        let (origin, _) = routed_service(vec![
+            (
+                "/validation-admission",
+                StatusCode::OK,
+                json!({"state":"ROE_LOCKED"}).to_string(),
+            ),
+            ("/authority", status, body),
+        ])
+        .await;
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_audit_token(M4_TOKEN)
+            .unwrap();
+        assert_eq!(
+            client
+                .check_state(Uuid::parse_str(ID).unwrap(), Some(&digest))
+                .await,
+            Err(expected)
+        );
+    }
+    // Without an audit credential the authority is never requested unauthenticated.
+    let (origin, mut calls) = routed_service(vec![(
+        "/validation-admission",
+        StatusCode::OK,
+        json!({"state":"ROE_LOCKED"}).to_string(),
+    )])
+    .await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    assert_eq!(
+        client
+            .check_state(Uuid::parse_str(ID).unwrap(), Some(&digest))
+            .await,
+        Err(StateError::Unavailable)
+    );
+    calls.recv().await.unwrap();
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
+    let (digest, _) = fixture_manifest();
     for (status, body, expected) in [
         (
             StatusCode::NOT_FOUND,
@@ -327,9 +596,14 @@ async fn unknown_engagement_and_missing_orchestrator_route_are_distinct() {
         ),
     ] {
         let (origin, _) = service(status, body.to_string(), &[]).await;
-        let client = PolicyClient::new(&origin, &origin).unwrap();
+        let client = PolicyClient::new(&origin, &origin)
+            .unwrap()
+            .with_audit_token("loopback-test-only")
+            .unwrap();
         assert_eq!(
-            client.check_state(Uuid::parse_str(ID).unwrap()).await,
+            client
+                .check_state(Uuid::parse_str(ID).unwrap(), Some(&digest))
+                .await,
             Err(expected)
         );
     }
@@ -340,12 +614,22 @@ async fn pause_invalidates_an_in_flight_reservation_before_origin_work() {
     let (origin, mut calls) = service(StatusCode::LOCKED, String::new(), &[]).await;
     let client = PolicyClient::new(&origin, &origin).unwrap();
     assert_eq!(
-        client.check_authority(Uuid::parse_str(ID).unwrap(), &Reservation {
-            id: Uuid::parse_str(RECEIPT).unwrap(), killswitch_epoch: 0, plan: plan(),
-        }).await,
+        client
+            .check_authority(
+                Uuid::parse_str(ID).unwrap(),
+                &Reservation {
+                    id: Uuid::parse_str(RECEIPT).unwrap(),
+                    killswitch_epoch: 0,
+                    plan: plan(),
+                }
+            )
+            .await,
         Err(StateError::PreconditionFailed)
     );
-    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/validation-admission"));
+    assert_eq!(
+        calls.recv().await.unwrap().path,
+        format!("/engagements/{ID}/validation-admission")
+    );
 }
 
 #[tokio::test]
@@ -354,7 +638,8 @@ async fn resolves_only_the_active_hash_bound_plan() {
         StatusCode::OK,
         json!({"state":"CONTROLLED_VALIDATION","approval":{
             "plan_id":PLAN_ID,"plan_hash":PLAN_HASH,"action":{}
-        }}).to_string(),
+        }})
+        .to_string(),
         &[],
     )
     .await;
@@ -371,18 +656,29 @@ async fn final_authority_check_rejects_changed_control() {
         StatusCode::OK,
         json!({"state":"CONTROLLED_VALIDATION","approval":{
             "plan_id":PLAN_ID,"plan_hash":PLAN_HASH,"action":{}
-        }}).to_string(),
+        }})
+        .to_string(),
         &[],
     )
     .await;
     let client = PolicyClient::new(&origin, &origin).unwrap();
     assert_eq!(
-        client.check_authority(Uuid::parse_str(ID).unwrap(), &Reservation {
-            id: Uuid::parse_str(RECEIPT).unwrap(), killswitch_epoch: 1, plan: plan(),
-        }).await,
+        client
+            .check_authority(
+                Uuid::parse_str(ID).unwrap(),
+                &Reservation {
+                    id: Uuid::parse_str(RECEIPT).unwrap(),
+                    killswitch_epoch: 1,
+                    plan: plan(),
+                }
+            )
+            .await,
         Err(StateError::PreconditionFailed)
     );
-    assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/validation-admission"));
+    assert_eq!(
+        calls.recv().await.unwrap().path,
+        format!("/engagements/{ID}/validation-admission")
+    );
 }
 
 #[tokio::test]
@@ -391,15 +687,23 @@ async fn final_authority_check_rejects_plan_substitution() {
         StatusCode::OK,
         json!({"state":"CONTROLLED_VALIDATION","approval":{
             "plan_id":PLAN_ID,"plan_hash":"cd".repeat(32),"action":{}
-        }}).to_string(),
+        }})
+        .to_string(),
         &[],
     )
     .await;
     let client = PolicyClient::new(&origin, &origin).unwrap();
     assert_eq!(
-        client.check_authority(Uuid::parse_str(ID).unwrap(), &Reservation {
-            id: Uuid::parse_str(RECEIPT).unwrap(), killswitch_epoch: 0, plan: plan(),
-        }).await,
+        client
+            .check_authority(
+                Uuid::parse_str(ID).unwrap(),
+                &Reservation {
+                    id: Uuid::parse_str(RECEIPT).unwrap(),
+                    killswitch_epoch: 0,
+                    plan: plan(),
+                }
+            )
+            .await,
         Err(StateError::PreconditionFailed)
     );
 }
@@ -422,7 +726,10 @@ async fn stop_requires_publication_acknowledgement() {
         let call = calls.recv().await.unwrap();
         assert_eq!(call.method, hyper::Method::POST);
         assert_eq!(call.path, format!("/engagements/{ID}/killswitch"));
-        assert_eq!(call.authorization.as_deref(), Some("Bearer stop-only-test-token"));
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some("Bearer stop-only-test-token")
+        );
         assert!(call.body.is_empty());
     }
 }

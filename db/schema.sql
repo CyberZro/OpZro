@@ -18,6 +18,8 @@ CREATE TABLE engagements (
     current_state engagement_state NOT NULL DEFAULT 'INIT_SCOPING',
     roe_manifest jsonb,
     roe_signature_hash char(64) CHECK (roe_signature_hash ~ '^[0-9a-f]{64}$'),
+    active_roe_manifest_hash char(64)
+        CHECK (active_roe_manifest_hash ~ '^[0-9a-f]{64}$'),
     CHECK (roe_manifest IS NULL OR (
         jsonb_typeof(roe_manifest -> 'engagement_id') = 'string'
         AND (roe_manifest ->> 'engagement_id')::uuid = id
@@ -306,6 +308,12 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+-- An approval nonce is global: an operator's signature over one canonical action
+-- cannot be copied into a second plan row (carried over from PR #9's binding).
+CREATE UNIQUE INDEX validation_plans_action_nonce_idx
+    ON validation_plans ((approved_action ->> 'nonce'))
+    WHERE approved_action IS NOT NULL;
 
 CREATE FUNCTION reject_approved_plan_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$

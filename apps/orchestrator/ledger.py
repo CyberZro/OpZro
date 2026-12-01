@@ -10,10 +10,12 @@ from contracts.events import ActorType, AuditEvent, EngagementState, RecordedAud
 from contracts.findings import FindingStatus
 from contracts.ledger import LedgerRecord
 from contracts.plans import ActivePlan, ValidationPlan
+from contracts.roe import RoeManifest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from psycopg import Connection
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
 
@@ -119,6 +121,16 @@ def get_control_authority(
         plan_id=plan_id, plan_hash=plan_hash, action=plan.approved_action,
     )
 
+def get_authority(conn: Connection, engagement_id: UUID) -> tuple[EngagementState, str | None]:
+    """Return state plus the RoE manifest digest bound at the last ROE_LOCKED entry."""
+    row = conn.execute(
+        "SELECT current_state, active_roe_manifest_hash FROM engagements WHERE id = %s",
+        (engagement_id,),
+    ).fetchone()
+    if row is None:
+        raise EngagementNotFound(engagement_id)
+    return EngagementState(row[0]), str(row[1]) if row[1] is not None else None
+
 
 def read_ledger(conn: Connection, engagement_id: UUID, since: int) -> list[LedgerRecord]:
     get_state(conn, engagement_id)
@@ -187,6 +199,24 @@ def _require_approved_plan(
             key.verify(bytes.fromhex(approval.signature), plan.approved_action.canonical_envelope())
         except (InvalidSignature, ValueError) as exc:
             raise TransitionDenied(Reason.PLAN_APPROVAL_INVALID, 403) from exc
+
+
+def _require_roe_manifest(conn: Connection, engagement_id: UUID, event: TransitionEvent) -> str:
+    if event.roe_manifest_hash is None:
+        raise TransitionDenied(Reason.ROE_BINDING_REQUIRED, 422)
+    row = conn.execute(
+        "SELECT roe_manifest FROM engagements WHERE id = %s", (engagement_id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise TransitionDenied(Reason.ROE_MANIFEST_NOT_FOUND, 404)
+    try:
+        document = RoeManifest.model_validate(row[0]).model_dump_json()
+    except (ValidationError, PydanticSerializationError) as exc:
+        raise TransitionDenied(Reason.INVALID_MANIFEST, 422) from exc
+    digest = hashlib.sha256(document.encode("utf-8")).hexdigest()
+    if digest != event.roe_manifest_hash:
+        raise TransitionDenied(Reason.ROE_MANIFEST_HASH_MISMATCH, 409)
+    return digest
 
 
 def _lock_engagement(conn: Connection, engagement_id: UUID) -> EngagementState:
@@ -300,10 +330,15 @@ def record_review_transition(
     trusted_keys: Mapping[str, Ed25519PublicKey],
 ) -> str:
     require_engagement_id(engagement_id, event)
+    # Authenticate before taking the row lock: an unsigned or forged event must
+    # not hold FOR UPDATE on the engagement or learn its state via STATE_MISMATCH.
     require_review_transition(event, trusted_keys)
     with conn.transaction():
         if _lock_engagement(conn, engagement_id) != event.from_state:
             raise TransitionDenied(Reason.STATE_MISMATCH, 409)
+        # Verify the human envelope again while the exact stored manifest and
+        # state that it authorizes are protected by the engagement row lock.
+        require_review_transition(event, trusted_keys)
         # Cycles must not make an already consumed approval valid a second time.
         # Audit-only event IDs occupy a separate namespace from transitions.
         prior = conn.execute(
@@ -317,16 +352,24 @@ def record_review_transition(
         if event.to_state == EngagementState.CONTROLLED_VALIDATION:
             # The graph admits this target only from AWAITING_HITL_GATE.
             _require_approved_plan(conn, engagement_id, event, trusted_keys)
+        active_manifest_hash = (
+            _require_roe_manifest(conn, engagement_id, event)
+            if event.to_state == EngagementState.ROE_LOCKED else None
+        )
         previous = _tail_hash(conn, engagement_id) or GENESIS_HASH
         digest = hash_record(previous, event)
         conn.execute(
             """WITH recorded AS (
-                   UPDATE engagements SET current_state = %s
+                   UPDATE engagements SET current_state = %s,
+                       active_roe_manifest_hash = COALESCE(%s, active_roe_manifest_hash)
                    WHERE id = %s RETURNING id
                )
                INSERT INTO immutable_audit_log (payload, prev_record_hash, record_hash)
                SELECT %s::jsonb, %s, %s FROM recorded""",
-            (event.to_state, engagement_id, event.model_dump_json(), previous, digest),
+            (
+                event.to_state, active_manifest_hash, engagement_id,
+                event.model_dump_json(), previous, digest,
+            ),
         )
         return digest
 

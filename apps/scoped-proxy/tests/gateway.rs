@@ -33,6 +33,15 @@ struct Gateway {
     target: TcpListener,
     redis: Subscription,
     outbox: PathBuf,
+    root: PathBuf,
+    manifest_hash: String,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self._process.start_kill();
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 impl Gateway {
@@ -44,9 +53,19 @@ impl Gateway {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = std::env::temp_dir().join(format!("m4-gateway-{}", Uuid::new_v4()));
         let outbox = root.join("outbox");
-        fs::create_dir(&root).unwrap();
+        let workspace = root.join(ID);
+        fs::create_dir_all(&workspace).unwrap();
+        let manifest = json!({
+            "engagement_id":ID,
+            "traffic_constraints":{"circuit_breaker_5xx_threshold":5},
+        })
+        .to_string();
+        let manifest_hash = format!("{:x}", Sha256::digest(manifest.as_bytes()));
+        fs::write(workspace.join("manifest.json"), manifest).unwrap();
+        fs::write(workspace.join("manifest.sha256"), &manifest_hash).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_scoped-proxy"))
             .env("SCOPED_PROXY_LISTEN", "127.0.0.1:0")
+            .env("SCOPED_PROXY_WORKSPACE_DIR", &root)
             .env(
                 "ORCHESTRATOR_URL",
                 format!("http://{}", orchestrator.local_addr().unwrap()),
@@ -84,6 +103,35 @@ impl Gateway {
             .unwrap();
         let proxy = line.strip_prefix("Listening on ").unwrap().parse().unwrap();
         let subscription = redis.accept_subscription().await;
+        // The provisioned workspace is reconciled from M2's durable stop epoch
+        // before the killswitch guard opens admission.
+        let (reconcile, _) = timeout(SETUP, orchestrator.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = BufReader::new(reconcile);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("GET /engagements/{ID}/state HTTP/1.1\r\n"));
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let body = json!({"state":"ROE_LOCKED"}).to_string();
+        reader
+            .into_inner()
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Killswitch-Epoch: 0\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
         let gateway = Self {
             _process: process,
             proxy,
@@ -93,6 +141,8 @@ impl Gateway {
             target,
             redis: subscription,
             outbox,
+            root,
+            manifest_hash,
         };
         // A missing ID distinguishes an acknowledged subscription from setup.
         timeout(SETUP, async {
@@ -144,19 +194,41 @@ impl Gateway {
         stream
     }
 
+    /// Accept the listener's ADR-0021 validation-admission read.
     async fn state_call(&self) -> TcpStream {
+        self.orchestrator_call("validation-admission", false).await
+    }
+
+    /// Accept the authenticated ADR-0021 manifest authority read.
+    async fn authority_call(&self) -> TcpStream {
+        self.orchestrator_call("authority", true).await
+    }
+
+    async fn orchestrator_call(&self, resource: &str, authenticated: bool) -> TcpStream {
         let (stream, _) = self.orchestrator.accept().await.unwrap();
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line, format!("GET /engagements/{ID}/validation-admission HTTP/1.1\r\n"));
+        assert_eq!(
+            line,
+            format!("GET /engagements/{ID}/{resource} HTTP/1.1\r\n")
+        );
+        let mut authorizations = 0;
         loop {
             line.clear();
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
             if line == "\r\n" {
                 break;
             }
+            if line.to_ascii_lowercase().starts_with("authorization:") {
+                authorizations += 1;
+                assert!(
+                    line.eq_ignore_ascii_case(&format!("Authorization: Bearer {TEST_TOKEN}\r\n")),
+                    "unexpected credential {line:?}"
+                );
+            }
         }
+        assert_eq!(authorizations, usize::from(authenticated));
         reader.into_inner()
     }
 
@@ -229,11 +301,35 @@ async fn paused_admission_refuses_http_and_connect_before_any_downstream_call() 
         for connect in [false, true] {
             let caller = gateway.request(connect, &[ID]).await;
             let mut authority = gateway.state_call().await;
-            authority.write_all(b"HTTP/1.1 423 Locked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            authority
+                .write_all(b"HTTP/1.1 423 Locked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
             assert_eq!(read_reply(caller).await.0, 412);
         }
         gateway.assert_no_downstream_call().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn respond_json(mut stream: TcpStream, body: &Value) {
+    let body = body.to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum Authority {
+    /// Terminal or pre-lock state: the manifest authority is never requested.
+    NotRequested,
+    Matching,
+    Mismatched,
+    Null,
+    OtherState,
 }
 
 #[tokio::test]
@@ -244,26 +340,77 @@ async fn enforces_state_at_the_listener_before_any_reservation_or_target_connect
             let reply = read_reply(gateway.request(false, &invalid_ids).await).await;
             assert_eq!(reply, (400, json!({"reason": "INVALID_ASSESSMENT_ID"})));
         }
-        for (state, connect, code, reason) in [
-            ("INIT_SCOPING", false, 412, "PRECONDITION_FAILED"),
-            ("HALTED_KILLSWITCH", false, 412, "PRECONDITION_FAILED"),
-            ("COMPLETED_ARCHIVED", true, 412, "PRECONDITION_FAILED"),
-            ("CONTROLLED_VALIDATION", false, 503, "MANIFEST_UNAVAILABLE"),
+        for (state, connect, authority, code, reason) in [
+            (
+                "INIT_SCOPING",
+                false,
+                Authority::NotRequested,
+                412,
+                "PRECONDITION_FAILED",
+            ),
+            (
+                "HALTED_KILLSWITCH",
+                false,
+                Authority::NotRequested,
+                412,
+                "PRECONDITION_FAILED",
+            ),
+            (
+                "COMPLETED_ARCHIVED",
+                true,
+                Authority::NotRequested,
+                412,
+                "PRECONDITION_FAILED",
+            ),
+            (
+                "CONTROLLED_VALIDATION",
+                false,
+                Authority::Mismatched,
+                503,
+                "STATE_UNAVAILABLE",
+            ),
+            (
+                "EVIDENCE_VERIFICATION",
+                true,
+                Authority::Null,
+                503,
+                "STATE_UNAVAILABLE",
+            ),
+            (
+                "CONTROLLED_VALIDATION",
+                false,
+                Authority::OtherState,
+                503,
+                "STATE_UNAVAILABLE",
+            ),
             (
                 "CONTROLLED_VALIDATION",
                 true,
+                Authority::Matching,
                 403,
                 "OPAQUE_TUNNEL_NOT_ALLOWED",
             ),
         ] {
             let caller = gateway.request(connect, &[ID]).await;
-            let mut upstream = gateway.state_call().await;
-            let body = json!({"state":state}).to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            upstream.write_all(response.as_bytes()).await.unwrap();
+            respond_json(gateway.state_call().await, &json!({"state":state})).await;
+            let digest = match authority {
+                Authority::NotRequested => None,
+                Authority::Matching | Authority::OtherState => Some(json!(gateway.manifest_hash)),
+                Authority::Mismatched => Some(json!("0".repeat(64))),
+                Authority::Null => Some(Value::Null),
+            };
+            if let Some(digest) = digest {
+                let authority_state = if matches!(authority, Authority::OtherState) {
+                    "HALTED_KILLSWITCH"
+                } else {
+                    state
+                };
+                respond_json(
+                    gateway.authority_call().await,
+                    &json!({"state":authority_state, "roe_manifest_hash":digest}),
+                )
+                .await;
+            }
             if code == 403 {
                 let (artifact, (event_id, body, _)) = tokio::join!(
                     acknowledge_evidence(&gateway.evidence),
@@ -354,14 +501,19 @@ async fn audit_outage_leaves_pre_200_rejection_in_the_durable_outbox() {
     timeout(SETUP, async {
         let gateway = Gateway::start().await;
         let caller = gateway.request(true, &[ID]).await;
-        let mut state = gateway.state_call().await;
-        let body = br#"{"state":"CONTROLLED_VALIDATION"}"#;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        state.write_all(head.as_bytes()).await.unwrap();
-        state.write_all(body).await.unwrap();
+        respond_json(
+            gateway.state_call().await,
+            &json!({"state":"CONTROLLED_VALIDATION"}),
+        )
+        .await;
+        respond_json(
+            gateway.authority_call().await,
+            &json!({
+                "state":"CONTROLLED_VALIDATION",
+                "roe_manifest_hash":&gateway.manifest_hash,
+            }),
+        )
+        .await;
         let _artifact = acknowledge_evidence(&gateway.evidence).await;
         let (mut pending, _) = gateway.orchestrator.accept().await.unwrap();
         let mut first = String::new();

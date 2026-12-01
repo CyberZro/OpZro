@@ -18,6 +18,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import httpx
+import main
 import pytest
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
@@ -112,7 +113,32 @@ def decision(response: httpx.Response, expected: bool) -> None:
     assert bool(response.headers.get(PLAN_HASH_HEADER)) is expected
 
 
+# M2's active RoE manifest digest per canonical engagement ID, as /authority reports it.
+# Sandbox.provision registers the first manifest provisioned for an engagement.
+AUTHORITY_DIGESTS: dict[str, str] = {}
+
+
+def authority_key(engagement: str) -> str:
+    try:
+        return str(UUID(engagement))
+    except ValueError:
+        return engagement
+
+
+def authority(request: httpx.Request) -> httpx.Response:
+    """M2 GET /engagements/{id}/authority: authenticated state plus active RoE digest."""
+    assert request.method == "GET" and request.url.path.endswith("/authority")
+    assert request.headers.get_list("authorization") == [f"Bearer {M4_TOKEN}"]
+    engagement = request.url.path.split("/")[-2]
+    return httpx.Response(200, json={
+        "state": "CONTROLLED_VALIDATION",
+        "roe_manifest_hash": AUTHORITY_DIGESTS[authority_key(engagement)],
+    })
+
+
 def ready(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/authority"):
+        return authority(request)
     assert request.method == "GET" and request.url.path.endswith("/validation-admission")
     return httpx.Response(
         200, json={"state": "CONTROLLED_VALIDATION", "approval": {
@@ -129,6 +155,7 @@ class Sandbox:
     opa: str
     store: AccountStore
     created_keys: set[str] = field(default_factory=set)
+    authorities: dict[str, str] = field(default_factory=lambda: AUTHORITY_DIGESTS)
 
     def provision(
         self, *, exact: bool = False, initialize: bool = True, mode: str = "HYBRID",
@@ -149,6 +176,7 @@ class Sandbox:
         engagement: str = manifest["engagement_id"]
         digest = hashlib.sha256(raw).hexdigest()
         (self.directory / f"{digest}.json").write_bytes(raw)
+        self.authorities.setdefault(authority_key(engagement), digest)
         if initialize:
             key = self.store._key(engagement)
             if key not in self.created_keys:
@@ -160,7 +188,7 @@ class Sandbox:
 
     @contextmanager
     def service(
-        self, *, state: Callable[[httpx.Request], httpx.Response] = ready,
+        self, *, state: Callable[[httpx.Request], httpx.Response] | None = None,
         now: datetime = NOW, time_us: Callable[[], int] | None = None,
         opa: str | None = None, redis_url: str | None = None, authenticated: bool = True,
     ) -> Iterator[TestClient]:
@@ -168,7 +196,8 @@ class Sandbox:
             manifest_dir=self.directory, orchestrator_url="http://orchestrator.invalid",
             opa_url=opa if opa is not None else self.opa,
             redis_url=redis_url if redis_url is not None else self.redis_url,
-            clock=lambda: now, time_us=time_us, transport=httpx.MockTransport(state),
+            clock=lambda: now, time_us=time_us,
+            transport=httpx.MockTransport(state or ready), authority_token=M4_TOKEN,
         )
         headers = M4_AUTHORIZATION if authenticated else {}
         with TestClient(app, headers=headers) as client:
@@ -198,7 +227,10 @@ def test_admission_pause_prevents_reservation_even_for_an_allowed_manifest(sandb
     key = sandbox.store._key(engagement)
     before = sandbox.store.redis.dump(key)
 
+    seen: list[str] = []
+
     def paused(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
         assert request.url.path == f"/engagements/{engagement}/validation-admission"
         return httpx.Response(423, json={"reason": "ACTIVE_VALIDATION_PAUSED"})
 
@@ -207,6 +239,8 @@ def test_admission_pause_prevents_reservation_even_for_an_allowed_manifest(sandb
         decision(response, False)
         assert response.json()["reason"] == "ACTIVE_VALIDATION_PAUSED"
     assert sandbox.store.redis.dump(key) == before
+    # The pause wins before the ADR-0021 manifest-binding authority is ever consulted.
+    assert seen and set(seen) == {f"/engagements/{engagement}/validation-admission"}
 
 
 def test_evaluate_requires_m4_auth_before_policy_dependencies(
@@ -243,7 +277,10 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
     assert digest == hashlib.sha256(ROE.read_bytes()).hexdigest()
 
     def fixture_state(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/engagements/{engagement}/validation-admission"
+        assert request.url.path in {
+            f"/engagements/{engagement}/validation-admission",
+            f"/engagements/{engagement}/authority",
+        }
         return ready(request)
 
     with sandbox.service(state=fixture_state) as client:
@@ -294,6 +331,8 @@ def test_plan_count_is_consumed_atomically(sandbox: Sandbox) -> None:
     sandbox.created_keys.add(sandbox.store._approval_key(engagement, nonce))
 
     def one_shot(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/authority"):
+            return authority(request)
         assert request.url.path.endswith("/validation-admission")
         return httpx.Response(200, json={
             "state": "CONTROLLED_VALIDATION",
@@ -479,6 +518,95 @@ def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
         decision(client.post("/evaluate", json=envelope(digest)), False)
 
 
+def authority_answering(
+    engagement: str, response: Callable[[httpx.Request], httpx.Response], seen: list[str],
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Validation-admission allows the exact plan; /authority answers with `response`."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == f"/engagements/{engagement}/authority":
+            assert request.headers.get_list("authorization") == [f"Bearer {M4_TOKEN}"]
+            return response(request)
+        assert request.url.path == f"/engagements/{engagement}/validation-admission"
+        return ready(request)
+    return handler
+
+
+@pytest.mark.parametrize("body", [
+    {"state": "CONTROLLED_VALIDATION", "roe_manifest_hash": None},  # no active digest in M2
+    {"state": "CONTROLLED_VALIDATION", "roe_manifest_hash": "0" * 64},  # different digest
+    {"state": "HALTED_KILLSWITCH", "roe_manifest_hash": "MATCH"},  # authority moved on
+    {"state": "ROE_LOCKED", "roe_manifest_hash": "MATCH"},
+])
+def test_authority_digest_mismatch_denies_without_reservation(
+    sandbox: Sandbox, body: dict[str, object],
+) -> None:
+    engagement, digest = sandbox.provision()
+    answer = {**body, "roe_manifest_hash": digest} if body["roe_manifest_hash"] == "MATCH" else body
+    key = sandbox.store._key(engagement)
+    before = sandbox.store.redis.dump(key)
+    seen: list[str] = []
+    with sandbox.service(state=authority_answering(
+        engagement, lambda _: httpx.Response(200, json=answer), seen,
+    )) as client:
+        denied = client.post("/evaluate", json=envelope(digest))
+        decision(denied, False)
+        assert denied.json()["reason"] == "ROE_MANIFEST_MISMATCH"
+    assert f"/engagements/{engagement}/authority" in seen
+    assert sandbox.store.redis.dump(key) == before
+
+
+def test_stale_authority_after_relock_denies_previous_manifest(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision()
+    _, relocked = sandbox.provision(engagement_id=engagement, max_requests_per_second=2)
+    assert relocked != digest
+    seen: list[str] = []
+    with sandbox.service(state=authority_answering(engagement, lambda _: httpx.Response(200, json={
+        "state": "CONTROLLED_VALIDATION", "roe_manifest_hash": relocked,
+    }), seen)) as client:
+        stale = client.post("/evaluate", json=envelope(digest))
+        decision(stale, False)
+        assert stale.json()["reason"] == "ROE_MANIFEST_MISMATCH"
+        current = client.post("/evaluate", json=envelope(relocked))
+        decision(current, True)
+        assert sandbox.store.complete(engagement, current.headers[HEADER], 200)
+
+
+def offline_authority(_: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("test-only authority outage")
+
+
+@pytest.mark.parametrize("response", [
+    offline_authority,
+    lambda _: httpx.Response(401),
+    lambda _: httpx.Response(500),
+    lambda _: httpx.Response(204),
+    lambda _: httpx.Response(200, content=b"not json"),
+    lambda _: httpx.Response(200, json={}),
+    lambda _: httpx.Response(200, json={"state": "CONTROLLED_VALIDATION"}),
+    lambda _: httpx.Response(200, json={
+        "state": "CONTROLLED_VALIDATION", "roe_manifest_hash": "AB" * 32,
+    }),
+    lambda _: httpx.Response(200, json={
+        "state": "CONTROLLED_VALIDATION", "roe_manifest_hash": "ab" * 32, "extra": True,
+    }),
+    lambda _: httpx.Response(200, json={"state": "NOT_A_STATE", "roe_manifest_hash": "ab" * 32}),
+])
+def test_authority_failure_or_malformed_answer_is_unavailable(
+    sandbox: Sandbox, response: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    engagement, digest = sandbox.provision()
+    key = sandbox.store._key(engagement)
+    before = sandbox.store.redis.dump(key)
+    seen: list[str] = []
+    with sandbox.service(state=authority_answering(engagement, response, seen)) as client:
+        denied = client.post("/evaluate", json=envelope(digest))
+        decision(denied, False)
+        assert denied.json()["reason"] == "STATE_UNAVAILABLE"
+    assert f"/engagements/{engagement}/authority" in seen
+    assert sandbox.store.redis.dump(key) == before
+
+
 def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision()
     state = "CONTROLLED_VALIDATION"
@@ -492,7 +620,9 @@ def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
         decision(admitted, True)
         assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)
         state = "HALTED_KILLSWITCH"
-        decision(client.post("/evaluate", json=envelope(digest)), False)
+        halted = client.post("/evaluate", json=envelope(digest))
+        decision(halted, False)
+        assert halted.json()["reason"] == "STATE_DENIED"
 
 
 def test_unavailable_dependencies_deny(sandbox: Sandbox) -> None:
@@ -534,7 +664,12 @@ def test_resigned_manifests_and_uuid_aliases_share_accounting(sandbox: Sandbox) 
         _, another_digest = sandbox.provision(engagement_id=alternate_id, max_requests_per_second=1)
         assert another_digest != digest
         assert sandbox.store.complete(alternate_id, accepted.headers[HEADER], 200)
-        decision(client.post("/evaluate", json=envelope(another_digest)), False)
+        # M2 re-locked the re-signed manifest, so the digest binding passes and the
+        # denial must come from the shared per-engagement accounting.
+        sandbox.authorities[authority_key(engagement)] = another_digest
+        shared = client.post("/evaluate", json=envelope(another_digest))
+        decision(shared, False)
+        assert shared.json()["reason"] == "RATE_DENIED"
 
 
 def test_token_refill_uses_server_clock_per_engagement(sandbox: Sandbox) -> None:

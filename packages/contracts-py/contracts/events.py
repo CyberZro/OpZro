@@ -123,6 +123,8 @@ class TransitionEvent(BaseModel):
     # Absent ADR-0019 fields must not alter historical signatures or ledger digests.
     approved_plan_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
     approved_plan_hash: Sha256Hex | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Absent ADR-0021 fields likewise preserve pre-binding signatures and ledger rows.
+    roe_manifest_hash: Sha256Hex | None = Field(default=None, exclude_if=lambda value: value is None)
 
     def canonical_envelope(self) -> bytes:
         payload = self.model_dump(mode="json", exclude={"hitl_signature"})

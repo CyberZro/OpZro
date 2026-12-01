@@ -108,6 +108,10 @@ impl BoundManifest {
         self.engagement_id
     }
 
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub fn breaker_threshold(&self) -> NonZeroU64 {
         self.breaker_threshold
     }
@@ -154,6 +158,28 @@ fn service_origin(value: &str) -> Result<Url, &'static str> {
         return Err("expected an HTTP(S) service origin");
     }
     Ok(url)
+}
+
+/// Map an M2 admission-authority status to the shared fail-closed outcome:
+/// 423 (ADR-0021 pause) and a confirmed unknown engagement are precondition
+/// failures; every other non-200 answer is unavailable.
+async fn admission_response(response: Response) -> Result<Response, StateError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Missing {
+        reason: String,
+    }
+    match response.status() {
+        StatusCode::OK => Ok(response),
+        StatusCode::LOCKED => Err(StateError::PreconditionFailed),
+        StatusCode::NOT_FOUND => match read_json::<Missing>(response).await {
+            Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
+                Err(StateError::PreconditionFailed)
+            }
+            _ => Err(StateError::Unavailable),
+        },
+        _ => Err(StateError::Unavailable),
+    }
 }
 
 async fn read_json<T: DeserializeOwned>(mut response: Response) -> Option<T> {
@@ -393,19 +419,27 @@ impl PolicyClient {
         Ok(committed)
     }
 
-    /// This checks invariant 3 only. M3 separately enforces active validation.
-    pub async fn check_state(&self, id: Uuid) -> Result<(), StateError> {
+    /// Check invariant 3 and bind every post-lock admission to M2's active RoE.
+    ///
+    /// ADR-0021 (temporary pause): M2's validation-admission authority is read
+    /// first and its 423 denies every admission, so no digest lookup happens
+    /// while the pause is in force. ADR-0021 (active RoE manifest binding): when
+    /// admission is open, the authenticated M2 authority must also report the
+    /// same state and exactly this workspace's provisioned manifest digest.
+    /// A matching CONTROLLED_VALIDATION digest is not hard-coded as a third
+    /// pause here: validation-admission already pauses the listener and the
+    /// final pre-origin check, and M2 rejects entry to CONTROLLED_VALIDATION.
+    pub async fn check_state(
+        &self,
+        id: Uuid,
+        expected_manifest_hash: Option<&str>,
+    ) -> Result<(), StateError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StateResponse {
             state: String,
             #[serde(rename = "approval")]
             _approval: Option<serde_json::Value>,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Missing {
-            reason: String,
         }
         let mut url = self.orchestrator.clone();
         url.set_path(&format!("/engagements/{id}/validation-admission"));
@@ -415,23 +449,12 @@ impl PolicyClient {
             .send()
             .await
             .map_err(|_| StateError::Unavailable)?;
-        match response.status() {
-            StatusCode::OK => (),
-            StatusCode::LOCKED => return Err(StateError::PreconditionFailed),
-            StatusCode::NOT_FOUND => {
-                return match read_json::<Missing>(response).await {
-                    Some(error) if error.reason == "ENGAGEMENT_NOT_FOUND" => {
-                        Err(StateError::PreconditionFailed)
-                    }
-                    _ => Err(StateError::Unavailable),
-                };
-            }
-            _ => return Err(StateError::Unavailable),
-        }
-        let state: StateResponse = read_json(response).await.ok_or(StateError::Unavailable)?;
+        let state: StateResponse = read_json(admission_response(response).await?)
+            .await
+            .ok_or(StateError::Unavailable)?;
         match state.state.as_str() {
             "INIT_SCOPING" | "HALTED_KILLSWITCH" | "COMPLETED_ARCHIVED" => {
-                Err(StateError::PreconditionFailed)
+                return Err(StateError::PreconditionFailed);
             }
             "ROE_LOCKED"
             | "DISCOVERY_PASSIVE"
@@ -440,8 +463,52 @@ impl PolicyClient {
             | "CONTROLLED_VALIDATION"
             | "EVIDENCE_VERIFICATION"
             | "REMEDIATION_SYNTHESIS"
-            | "RETEST_VERIFICATION" => Ok(()),
-            _ => Err(StateError::Unavailable),
+            | "RETEST_VERIFICATION" => (),
+            _ => return Err(StateError::Unavailable),
+        }
+        self.check_manifest_authority(id, &state.state, expected_manifest_hash)
+            .await
+    }
+
+    /// Compare the authenticated M2 authority with the provisioned workspace
+    /// digest. Any absent, null, stale, malformed, or mismatched value fails
+    /// closed before M3 is asked for a reservation.
+    async fn check_manifest_authority(
+        &self,
+        id: Uuid,
+        admitted_state: &str,
+        expected_manifest_hash: Option<&str>,
+    ) -> Result<(), StateError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AuthorityResponse {
+            state: String,
+            roe_manifest_hash: Option<String>,
+        }
+        let expected = expected_manifest_hash.ok_or(StateError::Unavailable)?;
+        let authorization = self
+            .audit_authorization
+            .as_ref()
+            .ok_or(StateError::Unavailable)?;
+        let mut url = self.orchestrator.clone();
+        url.set_path(&format!("/engagements/{id}/authority"));
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
+            .send()
+            .await
+            .map_err(|_| StateError::Unavailable)?;
+        let authority: AuthorityResponse = read_json(admission_response(response).await?)
+            .await
+            .ok_or(StateError::Unavailable)?;
+        if authority.state == admitted_state
+            && valid_sha256(expected)
+            && authority.roe_manifest_hash.as_deref() == Some(expected)
+        {
+            Ok(())
+        } else {
+            Err(StateError::Unavailable)
         }
     }
 

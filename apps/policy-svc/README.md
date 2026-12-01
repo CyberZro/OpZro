@@ -1,7 +1,18 @@
 # Policy admission and settlement
 
 Admission still reads and SHA-256 verifies the active manifest file on every
-request, then checks fresh Redis state/time and M2 state. Admission obtains
+request, then checks fresh Redis state/time and M2 authority. Under the ADR-0021
+temporary pause, M3 first consults M2's `validation-admission` authority; its
+423 returns `ACTIVE_VALIDATION_PAUSED` before any further M2 call and before a
+reservation. Only when that authority allows the exact plan does M3 also read
+M2's authenticated `GET /engagements/{id}/authority` (bearer `M4_AUDIT_TOKEN`,
+or the `authority_token` argument) and require `CONTROLLED_VALIDATION` with an
+active RoE manifest digest equal to the request's `manifest_hash` (ADR-0021
+active RoE manifest binding). A null, stale or different digest, or a different
+state, returns `ROE_MANIFEST_MISMATCH`; a transport failure, non-200 answer or
+malformed body returns `STATE_UNAVAILABLE`. M3 adds no separate hard-coded
+`TRANSITION_UNAVAILABLE`: the validation-admission pause already closes it, and
+M2 rejects entry to `CONTROLLED_VALIDATION`. Admission obtains
 the bucket, receipt count and Redis `TIME` in one atomic Lua snapshot, saving
 one Redis round trip compared with separate snapshot and clock commands.
 Bucket arithmetic stays in Python, and each CAS retry takes a new snapshot.
@@ -12,9 +23,11 @@ after a cache hit. The bounded
 manifest timestamp strings are retained for OPA's nanosecond comparison.
 
 Each admission attempt, including every CAS retry, first validates the Redis
-snapshot and clock, then starts a new M2 state GET while evaluating OPA. Both
-results must allow before the reservation CAS. M2's response carries the exact
-hash-bound active plan and latest durable halt/reset ledger epoch. M3 recomputes
+snapshot and clock, then starts a new M2 admission-authority check while evaluating OPA.
+Both results must allow before the reservation CAS. M2's validation-admission
+response carries the exact hash-bound active plan and latest durable halt/reset
+ledger epoch, and the separate authenticated authority read binds the active
+RoE manifest digest. M3 recomputes
 the canonical request digest from M4's scheme, explicit authority and port,
 method, raw path and query, ordered end-to-end headers, and body digest, then
 compares every field with the approved action. The same Redis Lua operation

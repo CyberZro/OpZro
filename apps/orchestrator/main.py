@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
 from uuid import UUID
 
-from contracts.events import ActorType, AuditEvent, EngagementState, TransitionEvent
+from contracts.events import ActorType, AuditEvent, EngagementState, Sha256Hex, TransitionEvent
 from contracts.ledger import LedgerRecord
 from contracts.plans import ActivePlan
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -30,8 +30,9 @@ from deps import Services, services
 from engagements import router as engagements_router
 from finding_promotions import router as finding_promotions_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_control_authority, get_killswitch_control,
-    halt_engagement, read_ledger, record_audit_event, record_review_transition,
+    AuditReplayConflict, EngagementNotFound, get_authority, get_control_authority,
+    get_killswitch_control, halt_engagement, read_ledger, record_audit_event,
+    record_review_transition,
 )
 from signatures import load_operator_public_keys
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
@@ -46,6 +47,11 @@ Resources = Annotated[Services, Depends(services)]
 class StateResponse(BaseModel):
     state: EngagementState
     approval: ActivePlan | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AuthorityResponse(BaseModel):
+    state: EngagementState
+    roe_manifest_hash: Sha256Hex | None
 
 
 class TransitionError(BaseModel):
@@ -249,6 +255,12 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
+    def authority(id: UUID, resources: Resources) -> AuthorityResponse:
+        with resources.database.connection() as conn:
+            state, manifest_hash = get_authority(conn, id)
+        return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
+
     @app.get("/engagements/{id}/ledger", response_model_by_alias=False)
     def ledger(id: UUID, resources: Resources,
                since: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0) -> list[LedgerRecord]:
@@ -378,12 +390,13 @@ def create_app(
                 "model": TransitionError,
                 "description": (
                     "The authenticated caller scope, a required transition signature, "
-                    "or a stored plan approval signature is missing or invalid."
+                    "or a stored plan approval signature is missing or invalid, or "
+                    "active validation is paused."
                 ),
             },
-            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, missing plan binding, or missing exact action."},
+            404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale plan or RoE manifest hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event or stored manifest, mismatched engagement ID, missing plan or RoE binding, or missing exact action."},
         },
     )
     def transition(
@@ -396,6 +409,9 @@ def create_app(
         AI_AGENT and SYSTEM events require a bearer identity scoped to the exact
         actor, engagement, and edge. Entry to ROE_LOCKED, CONTROLLED_VALIDATION,
         and COMPLETED_ARCHIVED remains human-only, including reset after a halt.
+        Entry to CONTROLLED_VALIDATION remains fail-closed with
+        TRANSITION_UNAVAILABLE while active validation is paused (ADR-0021).
+        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Entry to CONTROLLED_VALIDATION also binds the approval to the stored
         plan in this engagement via approved_plan_id and approved_plan_hash.
         Applied transition event IDs cannot be reused within an engagement.

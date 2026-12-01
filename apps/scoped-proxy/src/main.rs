@@ -85,7 +85,10 @@ async fn handle(
     let state = tokio::select! {
         biased;
         () = breaker.wait_blocked(id) => return stop_response(breaker),
-        result = transport::Timing::measure_work(&timing, policy.check_state(id)) => result,
+        result = transport::Timing::measure_work(
+            &timing,
+            policy.check_state(id, transport.manifest_digest(id)),
+        ) => result,
     };
     transport::Timing::record(&timing, "state", phase_started);
     if breaker.blocked(id) {

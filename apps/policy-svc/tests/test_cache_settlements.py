@@ -20,7 +20,8 @@ import main
 from main import Decision, DecisionCache, Evaluation, HttpRequest, create_app
 from settlements import Completion, ConflictingCompletion, SettlementBatch
 from test_evaluate import (
-    HEADER, M4_AUTHORIZATION, NOW, Sandbox, decision, envelope, opa_url, ready, sandbox,
+    HEADER, M4_AUTHORIZATION, NOW, Sandbox, authority_key, decision, envelope, opa_url, ready,
+    sandbox,
 )
 
 
@@ -146,7 +147,8 @@ def test_cache_scope_denials_only_and_fresh_state_and_redis(sandbox: Sandbox, mo
 
     def state_request(request: httpx.Request) -> httpx.Response:
         nonlocal checks
-        checks += 1
+        if request.url.path.endswith("/validation-admission"):
+            checks += 1  # one per check_state call; /authority follows only when allowed
         if state == "CONTROLLED_VALIDATION":
             return ready(request)
         return httpx.Response(
@@ -623,7 +625,7 @@ def test_authority_pool_bounds_jobs_and_releases_slots() -> None:
     with ThreadPoolExecutor(max_workers=4) as executor, ThreadPoolExecutor(max_workers=6) as requests:
         authority = main.AuthorityChecks(executor, workers=2)
 
-        def check() -> Decision | int | None:
+        def check() -> main.AuthorityResult:
             with authority.pending(state) as future:
                 return future.result()
 
@@ -695,6 +697,7 @@ def test_slow_authority_join_preserves_fresh_opa_window(
     raw = json.dumps(document).encode()
     digest = hashlib.sha256(raw).hexdigest()
     (sandbox.directory / f"{digest}.json").write_bytes(raw)
+    sandbox.authorities[authority_key(engagement)] = digest  # M2 locked this manifest
     now = datetime.fromisoformat(initial)
     first_policy_done = Event()
     original = main.check_rules

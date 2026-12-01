@@ -188,6 +188,14 @@ class StateAuthority(BaseModel):
     approval: ActivePlan | None = None
 
 
+class ManifestAuthority(BaseModel):
+    """M2's authenticated ADR-0021 authority: state and the RoE digest locked at ROE_LOCKED."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    state: EngagementState
+    roe_manifest_hash: str | None = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+
+
 @dataclass(frozen=True)
 class AdmissionAuthority:
     epoch: int
@@ -764,6 +772,32 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
     return Decision(allow=True, reason="ALLOWED")
 
 
+def check_manifest_binding(
+    orchestrator: httpx.Client, engagement_id: str, manifest_hash: str,
+) -> Decision | None:
+    """Require M2's authenticated active RoE digest to equal M3's provisioned manifest.
+
+    Transport failures, non-200 answers and malformed bodies are unavailable. A
+    null, stale or different digest, or a state other than CONTROLLED_VALIDATION,
+    is a mismatch. Either way the request is denied before any reservation.
+    """
+    try:
+        answer = orchestrator.get(f"/engagements/{engagement_id}/authority")
+        if answer.status_code != 200:
+            return Decision(reason="STATE_UNAVAILABLE")
+        strict_json(answer.content)
+        authority = ManifestAuthority.model_validate_json(answer.content)
+    except (httpx.HTTPError, ValueError, ValidationError):
+        return Decision(reason="STATE_UNAVAILABLE")
+    if (
+        authority.state != EngagementState.CONTROLLED_VALIDATION
+        or authority.roe_manifest_hash is None
+        or not secrets.compare_digest(authority.roe_manifest_hash, manifest_hash)
+    ):
+        return Decision(reason="ROE_MANIFEST_MISMATCH")
+    return None
+
+
 def check_state(
     orchestrator: httpx.Client, engagement_id: str, evaluation: Evaluation,
     clock: Callable[[], datetime],
@@ -816,6 +850,16 @@ def check_state(
         return Decision(reason="CLOCK_UNAVAILABLE")
     if now.astimezone(timezone.utc) >= approval.action.expires_at.astimezone(timezone.utc):
         return Decision(reason="PLAN_EXPIRED")
+    # ADR-0021 active RoE manifest binding (#24): the manifest M3 evaluated must be
+    # the exact digest M2 locked at ROE_LOCKED. This runs last, inside every
+    # reservation retry, so a paused or otherwise denied request never reaches it.
+    # Deliberately no unconditional TRANSITION_UNAVAILABLE here: the
+    # validation-admission 423 above already pauses M3 (ADR-0021 temporary pause),
+    # and M2 also rejects entry to CONTROLLED_VALIDATION; a third hard-coded pause
+    # would make the exact-plan allow path permanently untestable.
+    binding = check_manifest_binding(orchestrator, engagement_id, evaluation.manifest_hash)
+    if binding is not None:
+        return binding
     return AdmissionAuthority(
         epoch=epoch, nonce=str(approval.action.nonce),
         max_executions=approval.action.max_executions,
@@ -829,15 +873,19 @@ def create_app(
     clock: Callable[[], datetime] | None = None,
     transport: httpx.BaseTransport | None = None,
     time_us: Callable[[], int] | None = None,
+    authority_token: str | None = None,
 ) -> FastAPI:
     utc_now = clock or (lambda: datetime.now(timezone.utc))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         directory = manifest_dir or Path(os.environ["POLICY_MANIFEST_DIR"])
+        token = authority_token if authority_token is not None else os.environ.get("M4_AUDIT_TOKEN")
+        authority_headers = {"Authorization": "Bearer " + token} if token else {}
         with (
             httpx.Client(base_url=orchestrator_url or os.environ["ORCHESTRATOR_URL"],
-                         transport=transport, trust_env=False, timeout=2) as orchestrator,
+                         transport=transport, trust_env=False, timeout=2,
+                         headers=authority_headers) as orchestrator,
             httpx.Client(base_url=opa_url or os.environ["OPA_URL"], trust_env=False, timeout=2) as opa,
             Redis.from_url(redis_url or os.environ["REDIS_URL"], decode_responses=True,
                            socket_connect_timeout=2, socket_timeout=2) as redis,
