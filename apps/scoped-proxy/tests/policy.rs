@@ -10,7 +10,8 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use policy_client::{
-    BoundManifest, EvaluationError, PolicyClient, PolicyRequest, Reservation, StateError,
+    BoundManifest, EvaluationError, PlanBinding, PolicyClient, PolicyRequest, Reservation,
+    StateError,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -21,6 +22,8 @@ use uuid::Uuid;
 const ID: &str = "93939393-3232-4242-8181-121212121212";
 const RECEIPT: &str = "301a8a70-da65-4c3a-a8e9-b1483cd3bd81";
 const M4_TOKEN: &str = "loopback-test-only";
+const PLAN_ID: &str = "bf5af540-147a-4976-844b-3f2b3ce5e4fd";
+const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 
 #[tokio::test]
 async fn records_policy_denial_for_the_bound_engagement() {
@@ -39,9 +42,10 @@ async fn records_policy_denial_for_the_bound_engagement() {
     let id = Uuid::parse_str(ID).unwrap();
     let manifest = BoundManifest::from_provisioned(id, &digest, &raw).unwrap();
     let input = request();
+    let plan = plan();
     let (decision, audit) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
         tokio::join!(
-            client.evaluate(&manifest, &input),
+            client.evaluate(&manifest, &plan, &input),
             mock_audit::acknowledge_audit(&audit, id, M4_TOKEN)
         )
     })
@@ -92,6 +96,11 @@ async fn service(
             for receipt in &receipts {
                 response = response.header("X-Policy-Reservation", receipt);
             }
+            if !receipts.is_empty() {
+                response = response
+                    .header("X-Policy-Plan-ID", PLAN_ID)
+                    .header("X-Policy-Plan-Hash", PLAN_HASH);
+            }
             let response = response.body(Full::new(Bytes::from(body.clone()))).unwrap();
             async move {
                 let (parts, body) = req.into_parts();
@@ -128,6 +137,19 @@ fn request() -> PolicyRequest<'static> {
         ip: "198.51.100.21".parse().unwrap(),
         path: "/public",
         ts: "2026-12-02T12:00:00Z",
+        scheme: "https",
+        authority: "api.staging.example.com:443",
+        path_and_query: "/public?sample=1",
+        headers: Vec::new(),
+        body_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        request_digest: "1111111111111111111111111111111111111111111111111111111111111111",
+    }
+}
+
+fn plan() -> PlanBinding {
+    PlanBinding {
+        id: Uuid::parse_str(PLAN_ID).unwrap(),
+        hash: PLAN_HASH.into(),
     }
 }
 
@@ -149,10 +171,11 @@ async fn sends_exact_evaluation_and_returns_reservation() {
     assert_eq!(bound.engagement_id(), id);
     assert_eq!(bound.breaker_threshold().get(), 5);
     assert_eq!(
-        client.evaluate(&bound, &request()).await,
+        client.evaluate(&bound, &plan(), &request()).await,
         Ok(Reservation {
             id: Uuid::parse_str(RECEIPT).unwrap(),
             killswitch_epoch: 0,
+            plan: plan(),
         })
     );
     let call = calls.recv().await.unwrap();
@@ -162,8 +185,8 @@ async fn sends_exact_evaluation_and_returns_reservation() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&call.body).unwrap(),
         json!({
-            "manifest_hash": digest,
-            "request": {"method":"GET","host":"api.staging.example.com","ip":"198.51.100.21","path":"/public","ts":"2026-12-02T12:00:00Z"}
+            "manifest_hash": digest, "approved_plan_id": PLAN_ID, "approved_plan_hash": PLAN_HASH,
+            "request": {"method":"GET","host":"api.staging.example.com","ip":"198.51.100.21","path":"/public","ts":"2026-12-02T12:00:00Z","scheme":"https","authority":"api.staging.example.com:443","path_and_query":"/public?sample=1","headers":[],"body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","request_digest":"1111111111111111111111111111111111111111111111111111111111111111"}
         })
     );
 }
@@ -235,7 +258,7 @@ async fn denies_on_policy_reason_or_invalid_allow_response() {
             .with_audit_token(M4_TOKEN)
             .unwrap();
         assert_eq!(
-            client.evaluate(&bound, &request()).await,
+            client.evaluate(&bound, &plan(), &request()).await,
             Err(expected),
             "{status} {body}"
         );
@@ -255,7 +278,7 @@ async fn rejects_evaluation_without_m4_credential_before_network() {
     let bound =
         BoundManifest::from_provisioned(Uuid::parse_str(ID).unwrap(), &digest, &raw).unwrap();
     assert_eq!(
-        client.evaluate(&bound, &request()).await,
+        client.evaluate(&bound, &plan(), &request()).await,
         Err(EvaluationError::Unavailable)
     );
     assert!(calls.try_recv().is_err());
@@ -317,26 +340,68 @@ async fn pause_invalidates_an_in_flight_reservation_before_origin_work() {
     let (origin, mut calls) = service(StatusCode::LOCKED, String::new(), &[]).await;
     let client = PolicyClient::new(&origin, &origin).unwrap();
     assert_eq!(
-        client.check_epoch(Uuid::parse_str(ID).unwrap(), 0).await,
+        client.check_authority(Uuid::parse_str(ID).unwrap(), &Reservation {
+            id: Uuid::parse_str(RECEIPT).unwrap(), killswitch_epoch: 0, plan: plan(),
+        }).await,
         Err(StateError::PreconditionFailed)
     );
     assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/validation-admission"));
 }
 
 #[tokio::test]
-async fn final_epoch_check_rejects_changed_control() {
-    let (origin, mut calls) = service(
+async fn resolves_only_the_active_hash_bound_plan() {
+    let (origin, _) = service(
         StatusCode::OK,
-        json!({"state":"CONTROLLED_VALIDATION"}).to_string(),
+        json!({"state":"CONTROLLED_VALIDATION","approval":{
+            "plan_id":PLAN_ID,"plan_hash":PLAN_HASH,"action":{}
+        }}).to_string(),
         &[],
     )
     .await;
     let client = PolicyClient::new(&origin, &origin).unwrap();
     assert_eq!(
-        client.check_epoch(Uuid::parse_str(ID).unwrap(), 1).await,
+        client.active_plan(Uuid::parse_str(ID).unwrap()).await,
+        Ok(plan())
+    );
+}
+
+#[tokio::test]
+async fn final_authority_check_rejects_changed_control() {
+    let (origin, mut calls) = service(
+        StatusCode::OK,
+        json!({"state":"CONTROLLED_VALIDATION","approval":{
+            "plan_id":PLAN_ID,"plan_hash":PLAN_HASH,"action":{}
+        }}).to_string(),
+        &[],
+    )
+    .await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    assert_eq!(
+        client.check_authority(Uuid::parse_str(ID).unwrap(), &Reservation {
+            id: Uuid::parse_str(RECEIPT).unwrap(), killswitch_epoch: 1, plan: plan(),
+        }).await,
         Err(StateError::PreconditionFailed)
     );
     assert_eq!(calls.recv().await.unwrap().path, format!("/engagements/{ID}/validation-admission"));
+}
+
+#[tokio::test]
+async fn final_authority_check_rejects_plan_substitution() {
+    let (origin, _) = service(
+        StatusCode::OK,
+        json!({"state":"CONTROLLED_VALIDATION","approval":{
+            "plan_id":PLAN_ID,"plan_hash":"cd".repeat(32),"action":{}
+        }}).to_string(),
+        &[],
+    )
+    .await;
+    let client = PolicyClient::new(&origin, &origin).unwrap();
+    assert_eq!(
+        client.check_authority(Uuid::parse_str(ID).unwrap(), &Reservation {
+            id: Uuid::parse_str(RECEIPT).unwrap(), killswitch_epoch: 0, plan: plan(),
+        }).await,
+        Err(StateError::PreconditionFailed)
+    );
 }
 
 #[tokio::test]

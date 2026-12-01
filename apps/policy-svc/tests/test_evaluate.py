@@ -36,6 +36,23 @@ HEADER = "X-Policy-Reservation"
 EPOCH_HEADER = "X-Policy-Killswitch-Epoch"
 M4_TOKEN = "test-only-m4-service-secret"
 M4_AUTHORIZATION: dict[str, str] = {"authorization": f"Bearer {M4_TOKEN}"}
+PLAN_ID_HEADER = "X-Policy-Plan-ID"
+PLAN_HASH_HEADER = "X-Policy-Plan-Hash"
+PLAN_ID = "bf5af540-147a-4976-844b-3f2b3ce5e4fd"
+PLAN_HASH = "ab" * 32
+PLAN_NONCE = "d24b8718-3b63-4520-b887-7e33422f1129"
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+ACTION = {
+    "scheme": "https", "authority": "api.staging.example.com:443", "method": "GET",
+    "path_and_query": "/v1/report", "headers": [], "body_sha256": EMPTY_SHA256,
+    "expected_delta": "The synthetic report is returned", "max_executions": 1000,
+    "expires_at": "2099-01-01T00:00:00Z", "nonce": PLAN_NONCE,
+}
+REQUEST_DIGEST = hashlib.sha256(json.dumps(
+    {key: ACTION[key] for key in (
+        "authority", "body_sha256", "headers", "method", "path_and_query", "scheme",
+    )}, sort_keys=True, separators=(",", ":"),
+).encode()).hexdigest()
 
 
 @pytest.fixture(scope="module")
@@ -72,10 +89,13 @@ def opa_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 def envelope(digest: str, **overrides: object) -> dict[str, object]:
     return {
-        "manifest_hash": digest,
+        "manifest_hash": digest, "approved_plan_id": PLAN_ID, "approved_plan_hash": PLAN_HASH,
         "request": {
             "method": "GET", "host": "api.staging.example.com", "ip": "198.51.100.7",
-            "path": "/v1/report", "ts": TS, **overrides,
+            "path": "/v1/report", "ts": TS, "scheme": "https",
+            "authority": "api.staging.example.com:443", "path_and_query": "/v1/report",
+            "headers": [], "body_sha256": EMPTY_SHA256, "request_digest": REQUEST_DIGEST,
+            **overrides,
         },
     }
 
@@ -88,12 +108,16 @@ def decision(response: httpx.Response, expected: bool) -> None:
     assert isinstance(body["reason"], str) and body["reason"]
     assert bool(response.headers.get(HEADER)) is expected
     assert bool(response.headers.get(EPOCH_HEADER)) is expected
+    assert bool(response.headers.get(PLAN_ID_HEADER)) is expected
+    assert bool(response.headers.get(PLAN_HASH_HEADER)) is expected
 
 
 def ready(request: httpx.Request) -> httpx.Response:
     assert request.method == "GET" and request.url.path.endswith("/validation-admission")
     return httpx.Response(
-        200, json={"state": "CONTROLLED_VALIDATION"},
+        200, json={"state": "CONTROLLED_VALIDATION", "approval": {
+            "plan_id": PLAN_ID, "plan_hash": PLAN_HASH, "action": ACTION,
+        }},
         headers={"X-Killswitch-Epoch": "0"},
     )
 
@@ -130,6 +154,7 @@ class Sandbox:
             if key not in self.created_keys:
                 assert not self.store.redis.exists(key), f"Expected a disposable Redis database; test key exists: {key}"
                 self.created_keys.add(key)
+                self.created_keys.add(self.store._approval_key(engagement, PLAN_NONCE))
             self.store.initialize(engagement)
         return engagement, digest
 
@@ -230,10 +255,74 @@ def test_exact_fixture_allow_and_deny(sandbox: Sandbox) -> None:
             {"ts": "2026-12-13T12:00:00Z"},
         ):
             decision(client.post("/evaluate", json=envelope(digest, **overrides)), False)
-        for host in ("api.staging.example.com", "web-app.staging.example.internal"):
-            accepted = client.post("/evaluate", json=envelope(digest, host=host))
-            decision(accepted, True)
-            assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+        accepted = client.post("/evaluate", json=envelope(digest))
+        decision(accepted, True)
+        assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+
+
+def test_exact_action_mutations_are_denied_before_reservation(sandbox: Sandbox) -> None:
+    _, digest = sandbox.provision()
+    with sandbox.service() as client:
+        for mutation in (
+            {"scheme": "http"},
+            {"method": "POST"},
+            {"host": "other.staging.example.com"},
+            {"authority": "api.staging.example.com:8443"},
+            {"path_and_query": "/v1/report?expanded=true"},
+            {"headers": [{"name": "x-mode", "value_hex": "73616665"}]},
+            {"body_sha256": "11" * 32},
+            {"request_digest": "22" * 32},
+        ):
+            response = client.post("/evaluate", json=envelope(digest, **mutation))
+            decision(response, False)
+            assert response.json()["reason"] == "PLAN_MISMATCH"
+        for field, replacement in (
+            ("approved_plan_id", "5fe0a4ba-e00a-41fa-b847-94c245d3796c"),
+            ("approved_plan_hash", "cd" * 32),
+        ):
+            payload = envelope(digest)
+            payload[field] = replacement
+            response = client.post("/evaluate", json=payload)
+            decision(response, False)
+            assert response.json()["reason"] == "PLAN_MISMATCH"
+
+
+def test_plan_count_is_consumed_atomically(sandbox: Sandbox) -> None:
+    engagement, digest = sandbox.provision(max_requests_per_second=100)
+    nonce = str(uuid4())
+    action = {**ACTION, "max_executions": 1, "nonce": nonce}
+    sandbox.created_keys.add(sandbox.store._approval_key(engagement, nonce))
+
+    def one_shot(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/validation-admission")
+        return httpx.Response(200, json={
+            "state": "CONTROLLED_VALIDATION",
+            "approval": {"plan_id": PLAN_ID, "plan_hash": PLAN_HASH, "action": action},
+        }, headers={"X-Killswitch-Epoch": "0"})
+
+    with sandbox.service(state=one_shot) as client:
+        accepted = client.post("/evaluate", json=envelope(digest))
+        decision(accepted, True)
+        assert sandbox.store.complete(engagement, accepted.headers[HEADER], 200)
+        replay = client.post("/evaluate", json=envelope(digest))
+        decision(replay, False)
+        assert replay.json()["reason"] == "PLAN_EXHAUSTED"
+
+
+def test_expired_plan_is_denied_before_reservation(sandbox: Sandbox) -> None:
+    _, digest = sandbox.provision()
+    action = {**ACTION, "expires_at": "2026-12-01T11:59:59Z"}
+
+    def expired(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "state": "CONTROLLED_VALIDATION",
+            "approval": {"plan_id": PLAN_ID, "plan_hash": PLAN_HASH, "action": action},
+        }, headers={"X-Killswitch-Epoch": "0"})
+
+    with sandbox.service(state=expired) as client:
+        response = client.post("/evaluate", json=envelope(digest))
+        decision(response, False)
+        assert response.json()["reason"] == "PLAN_EXPIRED"
 
 
 def test_client_cannot_backdate_service_window(sandbox: Sandbox) -> None:
@@ -393,9 +482,12 @@ def test_orchestrator_denial(sandbox: Sandbox, state: str) -> None:
 def test_halt_revokes_previously_allowed_scope(sandbox: Sandbox) -> None:
     engagement, digest = sandbox.provision()
     state = "CONTROLLED_VALIDATION"
-    with sandbox.service(state=lambda _: httpx.Response(
-        200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"},
-    )) as client:
+    def mutable_state(request: httpx.Request) -> httpx.Response:
+        if state == "CONTROLLED_VALIDATION":
+            return ready(request)
+        return httpx.Response(200, json={"state": state}, headers={"X-Killswitch-Epoch": "0"})
+
+    with sandbox.service(state=mutable_state) as client:
         admitted = client.post("/evaluate", json=envelope(digest))
         decision(admitted, True)
         assert sandbox.store.complete(engagement, admitted.headers[HEADER], 200)

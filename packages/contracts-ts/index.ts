@@ -17,7 +17,8 @@ export type Contract =
   | AttackChain
   | Finding
   | WorkflowTask
-  | ValidationPlan;
+  | ValidationPlan
+  | ActivePlan;
 export type EngagementState =
   | "INIT_SCOPING"
   | "ROE_LOCKED"
@@ -166,6 +167,28 @@ export interface ValidationPlan {
   id: string;
   engagement_id: string;
   blast_radius: BlastRadius;
+  approved_action?: ApprovedAction | null;
   approver_sig?: Ed25519Signature | null;
   second_approver_sig?: Ed25519Signature | null;
+}
+export interface ApprovedAction {
+  scheme: "http" | "https";
+  authority: string;
+  method: string;
+  path_and_query: string;
+  headers: ApprovedHeader[];
+  body_sha256: string;
+  expected_delta: string;
+  max_executions: number;
+  expires_at: string;
+  nonce: string;
+}
+export interface ApprovedHeader {
+  name: string;
+  value_hex: string;
+}
+export interface ActivePlan {
+  plan_id: string;
+  plan_hash: string;
+  action: ApprovedAction;
 }

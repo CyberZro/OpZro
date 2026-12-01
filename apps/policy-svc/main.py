@@ -5,6 +5,7 @@ origins, and Redis accounting. Request identifiers never select a network origin
 """
 
 import asyncio
+import calendar
 import hashlib
 import json
 import os
@@ -15,14 +16,17 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
-from typing import TypedDict
+from typing import Literal, TypedDict
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
 from contracts.events import EngagementState
+from contracts.plans import ActivePlan, ApprovedHeader
 from contracts.roe import ExecutionMode, RoeManifest
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
@@ -136,16 +140,40 @@ class RequestBodyLimitMiddleware:
 
 class HttpRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    method: str
-    host: str
-    ip: str
-    path: str
-    ts: str
+    method: str = Field(min_length=1, max_length=32)
+    host: str = Field(min_length=1, max_length=253)
+    ip: str = Field(min_length=2, max_length=45)
+    path: str = Field(min_length=1, max_length=8192)
+    ts: str = Field(min_length=1, max_length=64)
+    scheme: Literal["http", "https"]
+    authority: str = Field(min_length=3, max_length=512)
+    path_and_query: str = Field(min_length=1, max_length=8192)
+    # JSON carries arrays; FastAPI validates the decoded body in Python mode, where a
+    # strict tuple rejects every list. Relax only the container: each element is still
+    # validated as an ApprovedHeader and the 256-header bound still applies.
+    headers: tuple[ApprovedHeader, ...] = Field(max_length=256, strict=False)
+    body_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    request_digest: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+
+    def request_envelope(self) -> dict[str, object]:
+        return {
+            "authority": self.authority,
+            "body_sha256": self.body_sha256,
+            "headers": [header.model_dump(mode="json") for header in self.headers],
+            "method": self.method,
+            "path_and_query": self.path_and_query,
+            "scheme": self.scheme,
+        }
 
 
 class Evaluation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    approved_plan_id: str = Field(
+        pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+        min_length=36, max_length=36,
+    )
+    approved_plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
     request: HttpRequest
 
 
@@ -154,7 +182,21 @@ class Decision(BaseModel):
     reason: str
 
 
-AuthorityResult = Decision | int | None
+class StateAuthority(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    state: EngagementState
+    approval: ActivePlan | None = None
+
+
+@dataclass(frozen=True)
+class AdmissionAuthority:
+    epoch: int
+    nonce: str
+    max_executions: int
+    expires_at: datetime
+
+
+AuthorityResult = Decision | AdmissionAuthority | int | None
 KILLSWITCH_EPOCH_HEADER = "X-Killswitch-Epoch"
 POLICY_EPOCH_HEADER = "X-Policy-Killswitch-Epoch"
 
@@ -239,6 +281,14 @@ class AccountStore:
         except ValueError:
             pass
         return "redops:killswitch:v1:" + engagement_id
+
+    @staticmethod
+    def _approval_key(engagement_id: str, nonce: str) -> str:
+        try:
+            engagement_id = str(UUID(engagement_id))
+        except ValueError:
+            pass
+        return f"redops:approval:v1:{engagement_id}:{nonce}"
 
     def initialize(self, engagement_id: str) -> None:
         """Provision once without resetting live limits or outstanding work."""
@@ -360,13 +410,20 @@ class AccountStore:
                                   errors_5xx=bucket.errors_5xx)
                 decision = judge(runtime)
                 epoch: int | None = None
+                admission: AdmissionAuthority | None = None
                 if pending is not None:
                     authority_result = pending.result()
                     if isinstance(authority_result, Decision):
                         return authority_result, None, None
+                    if isinstance(authority_result, AdmissionAuthority):
+                        admission = authority_result
+                        epoch = authority_result.epoch
                     # None preserves direct trusted callers that predate epochs;
                     # production M2 supplies a validated integer on every allow.
-                    epoch = 0 if authority_result is None else authority_result
+                    elif authority_result is None:
+                        epoch = 0
+                    else:
+                        epoch = authority_result
                     if type(epoch) is not int or not 0 <= epoch <= 2**63 - 1:
                         raise InvalidInput("invalid killswitch epoch")
                 if decision.allow and allow_recheck is not None:
@@ -380,22 +437,58 @@ class AccountStore:
                 receipt = str(uuid4())
                 # Compare the exact snapshot evaluated by Rego. A competing change
                 # requires a new decision before any counters are written.
-                stored = self._update(
-                    "local control = redis.call('GET', ARGV[4]) "
-                    "if ARGV[5] ~= '' then "
-                    "local expected = ARGV[5] .. ':0' "
-                    "if not (ARGV[5] == '0' and not control) and control ~= expected then "
-                    "return 'stopped' end end "
-                    "if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1] then return 'retry' end "
-                    "if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then return 'retry' end "
-                    "redis.call('HSET', KEYS[1], 'state', ARGV[2], ARGV[3], '1') return 'ok'",
-                    key, raw, updated.model_dump_json(), receipt, control_key,
-                    "" if epoch is None else str(epoch),
-                )
+                if admission is None:
+                    stored = self._update(
+                        "local control = redis.call('GET', ARGV[4]) "
+                        "if ARGV[5] ~= '' then "
+                        "local expected = ARGV[5] .. ':0' "
+                        "if not (ARGV[5] == '0' and not control) and control ~= expected then "
+                        "return 'stopped' end end "
+                        "if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1] then return 'retry' end "
+                        "if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then return 'retry' end "
+                        "redis.call('HSET', KEYS[1], 'state', ARGV[2], ARGV[3], '1') return 'ok'",
+                        key, raw, updated.model_dump_json(), receipt, control_key,
+                        "" if epoch is None else str(epoch),
+                    )
+                else:
+                    expiry = admission.expires_at.astimezone(timezone.utc)
+                    expiry_seconds = calendar.timegm(expiry.utctimetuple())
+                    stored_value: object = self.redis.eval(
+                        "local control = redis.call('GET', ARGV[4]) "
+                        "local expected = ARGV[5] .. ':0' "
+                        "if not (ARGV[5] == '0' and not control) and control ~= expected then "
+                        "return 'stopped' end "
+                        "local now = redis.call('TIME') "
+                        "if #now[1] > #ARGV[7] or (#now[1] == #ARGV[7] and "
+                        "(now[1] > ARGV[7] or (now[1] == ARGV[7] and tonumber(now[2]) >= tonumber(ARGV[8])))) "
+                        "then return 'expired' end "
+                        "local used = redis.call('GET', KEYS[2]) "
+                        "if used and (string.match(used, '^%d+$') == nil or tonumber(used) >= tonumber(ARGV[6])) "
+                        "then return used and string.match(used, '^%d+$') and 'exhausted' or 'invalid' end "
+                        "if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1] then return 'retry' end "
+                        "if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then return 'retry' end "
+                        "redis.call('INCR', KEYS[2]) "
+                        "redis.call('HSET', KEYS[1], 'state', ARGV[2], ARGV[3], '1') return 'ok'",
+                        2, key, self._approval_key(engagement_id, admission.nonce),
+                        raw, updated.model_dump_json(), receipt, control_key, str(epoch),
+                        str(admission.max_executions), str(expiry_seconds), str(expiry.microsecond),
+                    )
+                    if isinstance(stored_value, bytes):
+                        stored = stored_value.decode("ascii")
+                    elif isinstance(stored_value, str):
+                        stored = stored_value
+                    else:
+                        raise InvalidInput("invalid approval accounting response")
                 if stored == "ok":
                     return decision, receipt, epoch
                 if stored == "stopped":
                     return Decision(reason="STATE_CHANGED"), None, None
+                if stored == "expired":
+                    return Decision(reason="PLAN_EXPIRED"), None, None
+                if stored == "exhausted":
+                    return Decision(reason="PLAN_EXHAUSTED"), None, None
+                if stored == "invalid":
+                    raise InvalidInput("invalid approval accounting")
         return Decision(reason="ACCOUNTING_BUSY"), None, None
 
     def reserve(
@@ -563,7 +656,7 @@ class DecisionCache:
     def __init__(self) -> None:
         self.lock = Lock()
         self.manifests: OrderedDict[str, tuple[RoeManifest, dict[str, object]]] = OrderedDict()
-        self.denials: OrderedDict[tuple[str, str, str, str, str, str], float] = OrderedDict()
+        self.denials: OrderedDict[tuple[str, ...], float] = OrderedDict()
 
     def invalidate(self, digest: str) -> None:
         with self.lock:
@@ -596,11 +689,16 @@ class DecisionCache:
         return value
 
     @staticmethod
-    def key(digest: str, request: HttpRequest) -> tuple[str, str, str, str, str, str]:
-        return digest, request.method, request.host, request.ip, request.path, request.ts
+    def key(evaluation: Evaluation) -> tuple[str, ...]:
+        request = evaluation.request
+        return (
+            evaluation.manifest_hash, evaluation.approved_plan_id, evaluation.approved_plan_hash,
+            request.method, request.host, request.ip, request.path, request.ts,
+            request.request_digest,
+        )
 
-    def scope_denied(self, digest: str, request: HttpRequest) -> bool:
-        key = self.key(digest, request)
+    def scope_denied(self, evaluation: Evaluation) -> bool:
+        key = self.key(evaluation)
         with self.lock:
             expiry = self.denials.get(key)
             if expiry is None:
@@ -611,12 +709,12 @@ class DecisionCache:
             self.denials.move_to_end(key)
             return True
 
-    def remember(self, digest: str, request: HttpRequest, decision: Decision) -> None:
+    def remember(self, evaluation: Evaluation, decision: Decision) -> None:
         if decision.allow or decision.reason != "SCOPE_DENIED":
             return
         with self.lock:
-            self.denials[self.key(digest, request)] = time.monotonic() + 1.0
-            self.denials.move_to_end(self.key(digest, request))
+            self.denials[self.key(evaluation)] = time.monotonic() + 1.0
+            self.denials.move_to_end(self.key(evaluation))
             while len(self.denials) > 2048:
                 self.denials.popitem(last=False)
 
@@ -640,7 +738,13 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
                 now: datetime, runtime: Runtime) -> Decision:
     if now.utcoffset() is None:
         return Decision(reason="CLOCK_UNAVAILABLE")
-    payload = {"manifest": manifest, "request": request.model_dump(),
+    # Keep the accepted Rego input schema stable; the exact action is enforced
+    # locally against M2 before this broad RoE decision can reserve capacity.
+    policy_request = {
+        "method": request.method, "host": request.host, "ip": request.ip,
+        "path": request.path, "ts": request.ts,
+    }
+    payload = {"manifest": manifest, "request": policy_request,
                "now": now.astimezone(timezone.utc).isoformat(), "runtime": runtime}
     try:
         answer = opa.post("/v1/data/redops", json={"input": payload})
@@ -660,7 +764,10 @@ def check_rules(opa: httpx.Client, manifest: dict[str, object], request: HttpReq
     return Decision(allow=True, reason="ALLOWED")
 
 
-def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | int:
+def check_state(
+    orchestrator: httpx.Client, engagement_id: str, evaluation: Evaluation,
+    clock: Callable[[], datetime],
+) -> Decision | AdmissionAuthority:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", engagement_id):
         return Decision(reason="INVALID_ENGAGEMENT_ID")
     try:
@@ -668,12 +775,13 @@ def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | in
         if answer.status_code == 423:
             return Decision(reason="ACTIVE_VALIDATION_PAUSED")
         answer.raise_for_status()
-        state = strict_json(answer.content)
-    except (httpx.HTTPError, ValueError):
+        strict_json(answer.content)
+        state = StateAuthority.model_validate_json(answer.content)
+    except (httpx.HTTPError, ValueError, ValidationError):
         return Decision(reason="STATE_UNAVAILABLE")
     # This API evaluates client-target traffic. Active validation requires
     # human approval in M2. A missing or unrecognized state denies admission.
-    if state != {"state": EngagementState.CONTROLLED_VALIDATION}:
+    if state.state != EngagementState.CONTROLLED_VALIDATION:
         return Decision(reason="STATE_DENIED")
     epochs = answer.headers.get_list(KILLSWITCH_EPOCH_HEADER)
     if len(epochs) != 1 or re.fullmatch(r"0|[1-9][0-9]{0,18}", epochs[0]) is None:
@@ -681,7 +789,38 @@ def check_state(orchestrator: httpx.Client, engagement_id: str) -> Decision | in
     epoch = int(epochs[0])
     if epoch > 2**63 - 1:
         return Decision(reason="STATE_UNAVAILABLE")
-    return epoch
+    approval = state.approval
+    if approval is None:
+        return Decision(reason="PLAN_BINDING_REQUIRED")
+    if (
+        str(approval.plan_id) != evaluation.approved_plan_id
+        or approval.plan_hash != evaluation.approved_plan_hash
+    ):
+        return Decision(reason="PLAN_MISMATCH")
+    request = evaluation.request
+    envelope = request.request_envelope()
+    canonical = json.dumps(
+        envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    expected_host = urlsplit(f"{request.scheme}://{request.authority}").hostname
+    if (
+        envelope != approval.action.request_envelope()
+        or hashlib.sha256(canonical).hexdigest() != request.request_digest
+        or approval.action.request_digest() != request.request_digest
+        or expected_host != request.host
+        or request.path != request.path_and_query.split("?", 1)[0]
+    ):
+        return Decision(reason="PLAN_MISMATCH")
+    now = clock()
+    if now.utcoffset() is None:
+        return Decision(reason="CLOCK_UNAVAILABLE")
+    if now.astimezone(timezone.utc) >= approval.action.expires_at.astimezone(timezone.utc):
+        return Decision(reason="PLAN_EXPIRED")
+    return AdmissionAuthority(
+        epoch=epoch, nonce=str(approval.action.nonce),
+        max_executions=approval.action.max_executions,
+        expires_at=approval.action.expires_at,
+    )
 
 
 def create_app(
@@ -753,10 +892,20 @@ def create_app(
     @app.post(
         "/evaluate",
         dependencies=[Depends(authenticate_m4), Depends(validate_wire)],
-        responses={200: {"headers": {"X-Policy-Reservation": {
-            "description": "Accounting receipt returned for an allowed evaluation.",
-            "schema": {"type": "string", "format": "uuid"},
-        }}}},
+        responses={200: {"headers": {
+            "X-Policy-Reservation": {
+                "description": "Accounting receipt returned for an allowed evaluation.",
+                "schema": {"type": "string", "format": "uuid"},
+            },
+            "X-Policy-Plan-ID": {
+                "description": "The exact active plan checked for this reservation.",
+                "schema": {"type": "string", "format": "uuid"},
+            },
+            "X-Policy-Plan-Hash": {
+                "description": "The signed plan-row digest checked for this reservation.",
+                "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            },
+        }}},
     )
     def evaluate(evaluation: Evaluation, request: Request, response: Response) -> Decision:
         """Evaluate one request and reserve capacity on allow.
@@ -782,10 +931,10 @@ def create_app(
             opa_sample = now
             if now.utcoffset() is None:
                 return Decision(reason="CLOCK_UNAVAILABLE")
-            if cache.scope_denied(evaluation.manifest_hash, evaluation.request):
+            if cache.scope_denied(evaluation):
                 return Decision(reason="SCOPE_DENIED")
             decision = check_rules(services.opa, document, evaluation.request, now, runtime)
-            cache.remember(evaluation.manifest_hash, evaluation.request, decision)
+            cache.remember(evaluation, decision)
             return decision
 
         def recheck_window(runtime: Runtime, allowed: Decision) -> Decision:
@@ -810,7 +959,9 @@ def create_app(
             decision, reservation, epoch = store.reserve_authorized(
                 manifest.engagement_id, manifest.traffic_constraints.max_requests_per_second, judge,
                 authority=services.authority,
-                state_check=lambda: check_state(services.orchestrator, manifest.engagement_id),
+                state_check=lambda: check_state(
+                    services.orchestrator, manifest.engagement_id, evaluation, utc_now,
+                ),
                 allow_recheck=recheck_window,
             )
         except (RedisError, ValueError):
@@ -819,6 +970,8 @@ def create_app(
             assert epoch is not None
             response.headers["X-Policy-Reservation"] = reservation
             response.headers[POLICY_EPOCH_HEADER] = str(epoch)
+            response.headers["X-Policy-Plan-ID"] = evaluation.approved_plan_id
+            response.headers["X-Policy-Plan-Hash"] = evaluation.approved_plan_hash
         return decision
 
     return app

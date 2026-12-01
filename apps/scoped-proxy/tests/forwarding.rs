@@ -140,7 +140,10 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                         ));
                         (
                             200,
-                            json!({"state":state.control_state.clone()})
+                            json!({"state":state.control_state.clone(),"approval":{
+                                "plan_id":"bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+                                "plan_hash":"ab".repeat(32),"action":{}
+                            }})
                                 .to_string()
                                 .into_bytes(),
                         )
@@ -169,9 +172,16 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                             wire.header("Authorization"),
                             Some("Bearer forwarding-fixture")
                         );
-                        state
-                            .evaluations
-                            .push(serde_json::from_slice(&wire.body).unwrap());
+                        let evaluation: Value = serde_json::from_slice(&wire.body).unwrap();
+                        headers.push((
+                            "X-Policy-Plan-ID",
+                            evaluation["approved_plan_id"].as_str().unwrap().to_owned(),
+                        ));
+                        headers.push((
+                            "X-Policy-Plan-Hash",
+                            evaluation["approved_plan_hash"].as_str().unwrap().to_owned(),
+                        ));
+                        state.evaluations.push(evaluation);
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
                         let active = state.receipts.len();
@@ -541,6 +551,26 @@ impl Fixture {
         assert_eq!(
             state.evaluations[0]["request"]["path"],
             path.split('?').next().unwrap()
+        );
+        assert_eq!(state.evaluations[0]["request"]["path_and_query"], path);
+        assert_eq!(state.evaluations[0]["request"]["headers"], json!([]));
+        assert_eq!(
+            state.evaluations[0]["request"]["body_sha256"],
+            format!("{:x}", Sha256::digest(b"payload")),
+        );
+        assert_eq!(
+            state.evaluations[0]["approved_plan_id"],
+            "bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+        );
+        assert_eq!(
+            state.evaluations[0]["approved_plan_hash"],
+            "ab".repeat(32),
+        );
+        assert_eq!(
+            state.evaluations[0]["request"]["request_digest"]
+                .as_str()
+                .map(str::len),
+            Some(64),
         );
         assert_eq!(state.completions, 1);
         assert!(state.receipts.is_empty());
