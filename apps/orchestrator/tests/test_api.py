@@ -46,6 +46,7 @@ def transition_caller(
     )
 STOP_HEADERS = {"Authorization": "Bearer test-m4-killswitch"}
 OPERATOR_STOP_HEADERS = {"Authorization": "Bearer test-operator-killswitch"}
+DRAFT_HEADERS = {"Authorization": "Bearer test-operator-roe-draft"}
 
 
 @pytest.fixture(scope="module")
@@ -64,6 +65,7 @@ def client(service_urls: tuple[str, str]) -> Iterator[TestClient]:
         database_url=database, redis_url=redis, m4_audit_token="test-m4-service",
         m4_killswitch_token="test-m4-killswitch",
         operator_killswitch_token="test-operator-killswitch",
+        operator_roe_draft_token="test-operator-roe-draft",
     )) as http:
         yield http
 

@@ -267,6 +267,51 @@ def test_hash_collision_in_ledger_is_ambiguous(migrated_database: str, tmp_path:
     assert not index.has_live_artifact_link(seed.engagement_id, digest)
 
 
+def test_transition_reusing_capture_event_id_keeps_link(migrated_database: str, tmp_path: Path) -> None:
+    raw = b"namespaced capture"
+    digest = hashlib.sha256(raw).hexdigest()
+    seed = seed_ledger(
+        migrated_database, evidence_sha256=digest,
+        capture_event_changes={"event_type": "PROXY_REQUEST_INCOMPLETE"},
+    )
+    store = ArtifactStore(tmp_path)
+    assert upload(store, raw) == digest
+    index = LinkIndex(tmp_path, migrated_database, store)
+    index.link(seed.finding_id, digest, seed.audit_hash)
+
+    def append(event: dict[str, object], record_hash: str) -> None:
+        with psycopg.connect(migrated_database) as conn:
+            conn.execute(
+                "INSERT INTO immutable_audit_log (payload, prev_record_hash, record_hash) VALUES (%s::jsonb, %s, %s)",
+                (json.dumps(event), seed.audit_hash, record_hash),
+            )
+
+    with psycopg.connect(migrated_database) as conn:
+        row = conn.execute(
+            "SELECT payload->>'event_id' FROM immutable_audit_log WHERE record_hash = %s", (seed.capture_hash,),
+        ).fetchone()
+    assert row is not None
+    common = {"event_id": row[0], "engagement_id": str(seed.engagement_id), "occurred_at": "2026-01-02T00:00:00Z"}
+    # Transition event IDs are a separate namespace from audit event IDs, so a
+    # non-human transition that reuses the capture's ID must not void the link.
+    append({
+        **common, "from_state": "ANALYTICAL_TRIAGE", "to_state": "REMEDIATION_SYNTHESIS",
+        "actor_type": "AI_AGENT", "actor_id": "triage-agent", "hitl_signature": None,
+    }, "d" * 64)
+    index.link(seed.finding_id, digest, seed.audit_hash, seed.engagement_id)
+    assert index.artifacts(seed.finding_id, seed.engagement_id) == [digest]
+    assert index.has_live_artifact_link(seed.engagement_id, digest)
+    # A second audit event under the capture's ID remains ambiguous.
+    append({
+        **common, "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
+        "event_type": "policy.denied", "payload": {"reason": "SCOPE_DENIED"},
+    }, "e" * 64)
+    with pytest.raises(MissingEvidence):
+        index.link(seed.finding_id, digest, seed.audit_hash, seed.engagement_id)
+    assert not index.has_linked_evidence(seed.finding_id, seed.engagement_id)
+    assert not index.has_live_artifact_link(seed.engagement_id, digest)
+
+
 def test_unrelated_local_links_are_rejected_on_read(migrated_database: str, tmp_path: Path) -> None:
     seed = seed_ledger(migrated_database)
     store = ArtifactStore(tmp_path)

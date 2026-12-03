@@ -185,8 +185,10 @@ WHERE l.payload->>'actor_kind' = 'SYSTEM'
       WHERE duplicate.record_hash = l.record_hash
   ) = 1
   AND (
+      -- Audit-only event IDs (capture IDs) are a namespace apart from transitions.
       SELECT count(*) FROM immutable_audit_log capture_id
       WHERE capture_id.engagement_id = l.engagement_id
+        AND capture_id.payload ? 'actor_kind'
         AND capture_id.payload->>'event_id' =
             l.payload->'payload'->>'capture_event_id'
   ) = 1

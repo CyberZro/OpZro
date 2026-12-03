@@ -1,5 +1,6 @@
 """Governed engagement progression, audit journal, and emergency stop API."""
 
+import asyncio
 import json
 import os
 import secrets
@@ -24,6 +25,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 from pydantic import BaseModel, Field
 from redis import Redis
 from redis.exceptions import RedisError
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receipt, lock_engagement
 from deps import Services, services
@@ -110,6 +112,100 @@ def publish_killswitch_control(
     return isinstance(result, int) and result == 1
 
 
+# The largest RoE manifest document the scoped proxy loads (transport.rs MAX_MANIFEST).
+# Every other request body this API accepts is a few kilobytes.
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+REQUEST_BODY_TIMEOUT_SECONDS = 10
+
+
+class RequestBodyRejected(HTTPException):
+    """Abort body intake. FastAPI re-raises HTTPException from body parsing unchanged."""
+
+
+class RequestBodyLimitMiddleware:
+    """Bound HTTP request bodies before Starlette can accumulate or decode them.
+
+    Routes parse JSON bodies before any handler-level authentication runs, so the
+    bound applies to every request ahead of routing.
+    """
+
+    def __init__(
+        self, app: ASGIApp, *, max_bytes: int = MAX_REQUEST_BODY_BYTES,
+        timeout_seconds: float = REQUEST_BODY_TIMEOUT_SECONDS,
+    ) -> None:
+        if max_bytes < 1 or timeout_seconds <= 0:
+            raise ValueError("request body limits must be positive")
+        self.app = app
+        self.max_bytes = max_bytes
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _content_length(scope: Scope) -> int | None:
+        values = [
+            value for name, value in scope.get("headers", [])
+            if name.lower() == b"content-length"
+        ]
+        if len(values) != 1:
+            return None
+        try:
+            return int(values[0])
+        except ValueError:
+            # The cumulative counter remains authoritative for absent,
+            # malformed, duplicated, or misleading declarations.
+            return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if (declared := self._content_length(scope)) is not None and declared > self.max_bytes:
+            await JSONResponse(
+                status_code=413, content={"detail": "REQUEST_BODY_TOO_LARGE"},
+            )(scope, receive, send)
+            return
+
+        received = 0
+        complete = False
+        deadline = asyncio.get_running_loop().time() + self.timeout_seconds
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal complete, received
+            if complete:
+                return await receive()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise RequestBodyRejected(408, "REQUEST_BODY_TIMEOUT")
+            try:
+                async with asyncio.timeout(remaining):
+                    message = await receive()
+            except TimeoutError:
+                raise RequestBodyRejected(408, "REQUEST_BODY_TIMEOUT") from None
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if len(chunk) > self.max_bytes - received:
+                    raise RequestBodyRejected(413, "REQUEST_BODY_TOO_LARGE")
+                received += len(chunk)
+                complete = not message.get("more_body", False)
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except RequestBodyRejected as exc:
+            if response_started:
+                raise
+            await JSONResponse(
+                status_code=exc.status_code, content={"detail": exc.detail},
+            )(scope, receive, send)
+
+
 async def validate_audit_wire(request: Request) -> None:
     """Keep loss of numeric precision or duplicate fields out of the immutable journal."""
     def distinct_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -136,6 +232,7 @@ def create_app(
     m4_audit_token: str | None = None, audit_outbox_path: str | None = None,
     transition_callers: tuple[TransitionCaller, ...] | None = None,
     m4_killswitch_token: str | None = None, operator_killswitch_token: str | None = None,
+    operator_roe_draft_token: str | None = None,
 ) -> FastAPI:
     keys = dict(trusted_public_keys) if trusted_public_keys is not None else load_operator_public_keys()
     audit_token = m4_audit_token if m4_audit_token is not None else os.getenv("M4_AUDIT_TOKEN")
@@ -148,6 +245,8 @@ def create_app(
         )
         if token
     )
+    draft_token = (operator_roe_draft_token if operator_roe_draft_token is not None
+                   else os.getenv("OPERATOR_ROE_DRAFT_TOKEN"))
     outbox_path = audit_outbox_path or os.getenv("ORCHESTRATOR_AUDIT_OUTBOX")
     callers = validate_transition_callers(
         transition_callers if transition_callers is not None else load_transition_callers()
@@ -213,6 +312,9 @@ def create_app(
                         outbox.close()
 
     app = FastAPI(lifespan=lifespan)
+    # Read by engagements.authenticate_draft_writer; None rejects every draft replacement.
+    app.state.roe_draft_token = draft_token.encode() if draft_token else None
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.include_router(engagements_router)
     app.include_router(finding_promotions_router)
 

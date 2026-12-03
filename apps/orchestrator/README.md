@@ -17,13 +17,26 @@ still halt, repeated requests remain idempotent, and Redis publication still
 occurs after the database commit. Keep both credentials out of browser assets
 and rotate them independently from `M4_AUDIT_TOKEN`.
 
+## Request body limits
+
+Every request body is bounded before it is buffered or JSON-decoded, including
+on routes that authenticate inside the handler. A body over 1 MiB (the scoped
+proxy's RoE manifest bound) returns 413 `REQUEST_BODY_TOO_LARGE`; a body not
+fully received within 10 seconds returns 408 `REQUEST_BODY_TIMEOUT`.
+
 ## Engagement drafts and listings
 
 `POST /engagements` accepts a complete `RoeManifest`, including its
 `signatures` object. Its `engagement_id` supplies the engagement UUID. A new
 draft starts in `INIT_SCOPING` and returns HTTP 201 with `engagement_id` and
 `manifest_hash`. A duplicate ID returns 409. `PUT /engagements/{id}/roe`
-replaces the draft and returns the same receipt with HTTP 200. If a transition
+replaces the draft and returns the same receipt with HTTP 200. Replacement
+requires exactly one bearer credential equal to `OPERATOR_ROE_DRAFT_TOKEN`.
+Provision it only to the authenticated operator ingress, distinct from every
+other credential; the ingress must remove any client-supplied authorization
+value before injecting it. A signed manifest is not accepted as a credential
+because copies are provisioned to other services. Missing, duplicate, wrong,
+or unconfigured credentials return 401 before the engagement row is read. If a transition
 has already moved the engagement out of scoping, replacement returns 409
 `STATE_MISMATCH`. Draft replacement clears any prior `roe_signature_hash` and
 `active_roe_manifest_hash`.

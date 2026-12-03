@@ -8,11 +8,17 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import psycopg
+import pytest
 from contracts.roe import RoeManifest
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
 
-from test_api import client as client, service_urls as service_urls
+import engagements as engagement_routes
+from main import create_app
+from test_api import (
+    AUDIT_HEADERS, DRAFT_HEADERS, OPERATOR_STOP_HEADERS, STOP_HEADERS,
+    client as client, service_urls as service_urls,
+)
 
 FIXTURE = Path(__file__).resolve().parents[3] / "tests/fixtures/roe_sample.json"
 
@@ -53,12 +59,14 @@ def test_create_and_replace_manifest(client: TestClient, service_urls: tuple[str
             "UPDATE engagements SET roe_signature_hash=%s, active_roe_manifest_hash=%s WHERE id=%s",
             ("0" * 64, "1" * 64, eid),
         )
-    updated = client.put(f"{path}/roe", json=changed.model_dump(mode="json"))
+    updated = client.put(f"{path}/roe", json=changed.model_dump(mode="json"), headers=DRAFT_HEADERS)
     assert updated.status_code == 200, updated.text
     assert updated.json() == {
         "engagement_id": str(eid), "manifest_hash": sha256(changed.model_dump_json().encode()).hexdigest(),
     }
-    assert client.put(f"{path}/roe", json=changed.model_dump(mode="json")).json() == updated.json()
+    assert client.put(
+        f"{path}/roe", json=changed.model_dump(mode="json"), headers=DRAFT_HEADERS,
+    ).json() == updated.json()
     with psycopg.connect(service_urls[0]) as db:
         assert db.execute(
             "SELECT roe_manifest, roe_signature_hash, active_roe_manifest_hash "
@@ -80,11 +88,11 @@ def test_invalid_drafts_and_unknown_engagement(client: TestClient) -> None:
         {**doc, "scope_boundaries": {**doc["scope_boundaries"], "allowed_identifiers": ["bad\x00name"]}},
     ):
         assert client.post("/engagements", json=invalid).status_code == 422
-    assert client.put(f"{path}/roe", json=doc).status_code == 404
+    assert client.put(f"{path}/roe", json=doc, headers=DRAFT_HEADERS).status_code == 404
     for kind in ("state", "tasks", "findings", "plans"):
         assert client.get(f"{path}/{kind}").status_code == 404
     assert client.post("/engagements", json=doc).status_code == 201
-    mismatch = client.put(f"{path}/roe", json={**doc, "engagement_id": str(uuid4())})
+    mismatch = client.put(f"{path}/roe", json={**doc, "engagement_id": str(uuid4())}, headers=DRAFT_HEADERS)
     assert mismatch.status_code == 422 and mismatch.json()["reason"] == "ENGAGEMENT_ID_MISMATCH"
 
 
@@ -98,7 +106,7 @@ def test_unencodable_draft_rejections_preserve_state(client: TestClient, service
         {**initial, "extra_field": "\ud800"},
     ]
     path = f"/engagements/{eid}"
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **DRAFT_HEADERS}
     for method, endpoint in (("POST", "/engagements"), ("PUT", f"{path}/roe")):
         for invalid in invalid_documents:
             response = client.request(method, endpoint, headers=headers, content=json.dumps(invalid).encode("ascii"))
@@ -122,7 +130,7 @@ def test_draft_update_cannot_race_past_state_lock(client: TestClient, service_ur
     with ThreadPoolExecutor(max_workers=1) as executor, psycopg.connect(service_urls[0]) as db:
         # Stand in for the transaction holding the engagement row while locking the RoE.
         db.execute("SELECT id FROM engagements WHERE id=%s FOR UPDATE", (eid,))
-        request = executor.submit(client.put, f"/engagements/{eid}/roe", json=updated)
+        request = executor.submit(client.put, f"/engagements/{eid}/roe", json=updated, headers=DRAFT_HEADERS)
         deadline = monotonic() + 5
         while monotonic() < deadline:
             if db.execute("""
@@ -138,6 +146,44 @@ def test_draft_update_cannot_race_past_state_lock(client: TestClient, service_ur
         denied = request.result(timeout=5)
         assert denied.status_code == 409 and denied.json()["reason"] == "STATE_MISMATCH"
         assert db.execute("SELECT roe_manifest FROM engagements WHERE id=%s", (eid,)).fetchone() == (initial,)
+    assert client.get(f"/engagements/{eid}/ledger").json() == []
+
+
+def test_draft_replacement_requires_operator_credential(
+    client: TestClient, service_urls: tuple[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eid = uuid4()
+    initial = manifest_for(str(eid)).model_dump(mode="json")
+    assert client.post("/engagements", json=initial).status_code == 201
+    # A copy of the stored manifest with only its signatures block changed is
+    # refused like any other body: a manifest never authenticates its sender.
+    replayed = {**initial, "signatures": {**initial["signatures"], "policy_hash_sha256": "a" * 64}}
+
+    def unreachable(*args: object) -> object:
+        raise AssertionError("an unauthenticated replacement reached the draft writer")
+
+    monkeypatch.setattr(engagement_routes, "_save_draft", unreachable)
+    path = f"/engagements/{eid}/roe"
+    credentials: list[dict[str, str] | list[tuple[str, str]]] = [
+        {}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic dGVzdDp0ZXN0"},
+        AUDIT_HEADERS, STOP_HEADERS, OPERATOR_STOP_HEADERS,
+        [("Authorization", DRAFT_HEADERS["Authorization"])] * 2,
+    ]
+    for headers in credentials:
+        for target, body in ((path, replayed), (f"/engagements/{uuid4()}/roe", replayed), (path, {"bad": 1})):
+            denied = client.put(target, json=body, headers=headers)
+            assert denied.status_code == 401, (headers, target, denied.text)
+            assert denied.headers["WWW-Authenticate"] == "Bearer"
+    # Without a configured credential no caller can replace a draft.
+    unconfigured = TestClient(create_app(
+        database_url=service_urls[0], redis_url=service_urls[1], operator_roe_draft_token="",
+    ))
+    assert unconfigured.put(path, json=replayed, headers=DRAFT_HEADERS).status_code == 401
+    with psycopg.connect(service_urls[0]) as db:
+        assert db.execute(
+            "SELECT current_state, roe_manifest, roe_signature_hash, active_roe_manifest_hash "
+            "FROM engagements WHERE id=%s", (eid,),
+        ).fetchone() == ("INIT_SCOPING", initial, None, None)
     assert client.get(f"/engagements/{eid}/ledger").json() == []
 
 

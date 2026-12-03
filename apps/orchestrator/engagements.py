@@ -1,5 +1,6 @@
 """Engagement scope drafts and operator-facing contract listings."""
 
+import secrets
 from hashlib import sha256
 from typing import Annotated, LiteralString, TypeVar
 from uuid import UUID
@@ -8,7 +9,8 @@ from contracts.findings import Finding
 from contracts.plans import ValidationPlan
 from contracts.roe import RoeManifest
 from contracts.tasks import WorkflowTask
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.errors import UntranslatableCharacter
 from psycopg.rows import dict_row
 from pydantic import BaseModel
@@ -21,6 +23,25 @@ from state_machine import Reason, TransitionDenied, parse_engagement_id
 router = APIRouter(prefix="/engagements")
 Resources = Annotated[Services, Depends(services)]
 RowModel = TypeVar("RowModel", bound=BaseModel)
+draft_bearer = HTTPBearer(auto_error=False)
+
+
+def authenticate_draft_writer(
+    request: Request,
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(draft_bearer)],
+) -> None:
+    """Admit only the operator ingress credential, before the draft row is read or locked.
+
+    A signed manifest is not a credential: copies reach other services and can be
+    replayed. An unconfigured credential rejects every replacement.
+    """
+    token: object = getattr(request.app.state, "roe_draft_token", None)
+    if (
+        not isinstance(token, bytes) or not token or bearer is None
+        or len(request.headers.getlist("authorization")) != 1
+        or not secrets.compare_digest(bearer.credentials.encode(), token)
+    ):
+        raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
 
 class DraftReceipt(BaseModel):
@@ -69,7 +90,10 @@ def create_engagement(manifest: RoeManifest, resources: Resources) -> DraftRecei
     return _save_draft(resources, manifest, None)
 
 
-@router.put("/{id}/roe")
+@router.put(
+    "/{id}/roe", dependencies=[Depends(authenticate_draft_writer)],
+    responses={401: {"description": "Invalid operator draft credential"}},
+)
 def update_roe(id: UUID, manifest: RoeManifest, resources: Resources) -> DraftReceipt:
     return _save_draft(resources, manifest, id)
 
