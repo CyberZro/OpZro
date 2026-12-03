@@ -28,7 +28,7 @@ Open `http://127.0.0.1:8765` on the same machine and sign in. The listener runs 
 
 ## Give a colleague case access
 
-Use a separate terminal on the service host, with the same `OPZRO_DATA` value. Use an actual employee account name. An administrator can access all engagements. Analysts can create engagements and edit records in their assigned cases. Viewers can read and export assigned cases. RedZro, BlueZro and PurpleZro identify work ownership within a case.
+Use a separate terminal on the service host, with the same `OPZRO_DATA` value. Use an actual employee account name. An administrator can access all engagements. Analysts can create engagements and edit records in their assigned cases. Viewers can read assigned cases. Case owners and administrators use **Case access** to grant memberships, transfer ownership, and choose whether viewers can download case material or read the private brief. RedZro, BlueZro and PurpleZro identify work ownership within a case.
 
 ```sh
 python3 -B -S server.py --data-dir "$OPZRO_DATA" add-user --username colleague.name --role analyst
@@ -44,25 +44,26 @@ Replace `ENG-ID` with the exact value from the demo command or the selected enga
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 operator@internal-host
 ```
 
-The database and backups contain sensitive case material in plaintext. Protect the host, local browser and backup storage accordingly. The account store is local. Employee identity federation, MFA and external audit anchoring require separate deployment work.
+The live database and standard SQLite backups contain sensitive case material in plaintext. The pilot guide documents optional GnuPG-encrypted backups. Protect the host, local browser, and backup storage. The account store is local. Employee identity federation, MFA and external audit anchoring require separate deployment work.
 
 ## Take over an incident and validate a fix
 
 1. **Open Overview.** Pick the engagement. The active incident shows its impact, last observation, unknowns, decision owner and next update. Open the incident record for the complete handoff. The team desks and register use the same underlying records.
 2. **Record the observation.** Create a RedZro finding. Record the source and the observation, then upload the original bytes in Evidence and link them to that finding. Downloads verify the stored size and SHA-256. Each evidence item may contain up to 8 MiB.
-3. **Coordinate remediation.** Create a linked BlueZro incident or task. Set the owner, impact and next update. Use an intel record for attributed source material and a rule record for a detection draft. Keep dedicated callback details in the private brief. Free text is included in reports.
-4. **Review the exact revision.** An independent named analyst opens the finding, starts a review and records the expected outcome. The reviewer completes it with an observation, linked evidence and a pass or fail. If the finding changes, open a new review on the updated revision. Closing checks the passing evidence again. A later failed review blocks closure until there is a subsequent eligible pass.
-5. **Hand off or export.** Open Reports and select the individual incident for a handoff, including one already resolved. Reports cover the entire engagement despite register pagination. The evidence manifest rehashes original bytes. Review the export before sharing it outside the case.
+3. **Coordinate remediation.** Create a linked BlueZro incident or task. Assign a named operator and record the impact, next update, zoned deadline, blockers, and playbook checks. Use an intel record for attributed source material and a rule record for a detection draft. Keep dedicated callback details in the private brief. Free text is included in reports.
+4. **Review the exact revision.** An independent named analyst opens the finding, starts a review and records the expected outcome. The reviewer completes it with an observation, linked evidence and a pass or fail. If the finding changes, open a new review on the updated revision. Closing checks the passing evidence again. A later failed review blocks closure until there is a subsequent eligible pass. Use **Recover plan** to cancel or reassign an abandoned plan with an audit reason.
+5. **Hand off or export.** Open Reports and select the individual incident for a handoff, including one already resolved. Reports cover the entire engagement despite register pagination. The evidence manifest rehashes original bytes. Use the printable redacted summary for aggregate counts only. Review the export before sharing it outside the case.
 6. **Verify contact details.** The case owner or an administrator saves the callback brief. After a callback through the team’s approved channel, another authorized operator records the attestation. A change to identity or callback details requires fresh verification.
 
-Record edits carry a revision. A conflict means another operator saved first. Reload the record and reapply your change to the new revision. Register, audit and evidence lists use cursors tied to the case and filters. A refresh includes new and recently moved records.
+Record edits carry a revision. A conflict means another operator saved first. Compare the saved and draft values, select the draft changes to keep, then save against the latest revision. Register, audit and evidence lists use cursors tied to the case and filters. A refresh includes new and recently moved records.
 
 ## Import reviewed data
 
-Open Reports, select a source format, name its origin and choose the local JSON file. Review the preview, then confirm. The receipt is bound to the account, case, format, source and payload. A retry of the same commit preserves deduplication. Sample files in `examples/` are synthetic.
+Open Reports, select a source format, name its origin and choose the local JSON file. Review the preview, then confirm. The receipt is bound to the account, case, format, source and payload. A retry of the same commit preserves deduplication. The [example files](examples/) are synthetic.
 
 - **SARIF** imports supported result messages as reviewable findings. **STIX** imports supported objects as attributed intelligence.
 - **OpZro cockpit snapshot** imports findings and tasks from the repository’s web cockpit format. In that cockpit, open **Engagement Cockpit → Export to OpZro**. The resulting file includes the source engagement UUID and the reviewable records. The destination case is selected explicitly at import. Its identity and memberships remain local.
+- **Approved ticket observations** imports an [offline ticket snapshot](examples/ticket-observations.json) as attributed local tasks.
 - The private center creates open records. Source confidence, state and mode are attributed data. Validation, assignment and closure are local operator decisions. Existing graph and plan data has no operational effect here.
 
 ## Offboarding and recovery
@@ -89,7 +90,7 @@ Create a backup to a new filename in private storage. The operation snapshots th
 python3 -B -S server.py --data-dir "$OPZRO_DATA" backup "$OPZRO_DATA/recovery-01.sqlite3"
 ```
 
-Restore with the matching release to a fresh directory. The old instance can remain available on its original port during the rehearsal.
+Restore to a fresh directory. For an upgrade from the preceding Git release, create the backup with that release’s CLI and follow the pilot guide. The old instance can remain available on its original port during the rehearsal.
 
 ```sh
 python3 -B -S server.py --data-dir "$PWD/../opzro-restored" restore "$OPZRO_DATA/recovery-01.sqlite3"
@@ -113,6 +114,7 @@ python3 -B -S -m unittest discover -p 'test_*.py' -v
 
 ```sh
 python3 -B qa/browser_check.py --chromium /usr/bin/chromium --output ../opzro-qa
+python3 -B qa/pilot_browser_check.py --chromium /usr/bin/chromium
 ```
 
 ```sh
