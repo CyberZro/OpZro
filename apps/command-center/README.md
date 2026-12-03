@@ -49,7 +49,7 @@ The database and backups contain sensitive case material in plaintext. Protect t
 ## Take over an incident and validate a fix
 
 1. **Open Overview.** Pick the engagement. The active incident shows its impact, last observation, unknowns, decision owner and next update. Open the incident record for the complete handoff. The team desks and register use the same underlying records.
-2. **Record the observation.** Create a RedZro finding. Record the source and the observation, then upload the original bytes in Evidence and link them to that finding. Downloads verify the stored size and SHA-256. Each evidence item may contain up to 4 MiB.
+2. **Record the observation.** Create a RedZro finding. Record the source and the observation, then upload the original bytes in Evidence and link them to that finding. Downloads verify the stored size and SHA-256. Each evidence item may contain up to 8 MiB.
 3. **Coordinate remediation.** Create a linked BlueZro incident or task. Set the owner, impact and next update. Use an intel record for attributed source material and a rule record for a detection draft. Keep dedicated callback details in the private brief. Free text is included in reports.
 4. **Review the exact revision.** An independent named analyst opens the finding, starts a review and records the expected outcome. The reviewer completes it with an observation, linked evidence and a pass or fail. If the finding changes, open a new review on the updated revision. Closing checks the passing evidence again. A later failed review blocks closure until there is a subsequent eligible pass.
 5. **Hand off or export.** Open Reports and select the individual incident for a handoff, including one already resolved. Reports cover the entire engagement despite register pagination. The evidence manifest rehashes original bytes. Review the export before sharing it outside the case.
@@ -100,6 +100,8 @@ python3 -B -S server.py --data-dir "$PWD/../opzro-restored" serve --port 8766
 ```
 
 Reconcile password resets, disabled users and membership revocations made after the backup before returning the restored instance to service. Sign in afresh, inspect the restored engagement and its review history, and download an evidence file. Compare its digest with the trusted record. To roll back, stop the replacement and restart the matching known-good source against its independently restored backup. Reconcile any writes made since that snapshot before allowing normal use.
+
+For deployment and recovery details, see the [pilot operations guide](PILOT.md).
 
 ## Verification
 

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -21,6 +22,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import domain
 import exchange
+import operations
 
 
 DB_NAME = "opzro.sqlite3"
@@ -350,6 +352,9 @@ class Handler(BaseHTTPRequestHandler):
             fail(405, "Method unavailable.")
         digest = self.digest()
         with closing(connect(self.server.db_path)) as db:
+            if path == "/api/health" and method == "GET":
+                db.execute("SELECT 1 FROM case_policy LIMIT 1").fetchone()
+                return Reply({"status":"ready"})
             if path == "/api/login" and method == "POST":
                 token, user, csrf = login(db, self.json_body(limit=4096), digest)
                 with transaction(db):
@@ -362,7 +367,8 @@ class Handler(BaseHTTPRequestHandler):
                 _, csrf = identity(db, digest)
                 if not hmac.compare_digest(self.only_header("X-CSRF-Token").encode(), csrf.encode()):
                     fail(403, "Invalid request verification token.")
-                data = self.json_body()
+                upload = method == "POST" and re.fullmatch(r"/api/cases/[^/]+/evidence",path)
+                data = self.json_body(limit=12 * 1024 * 1024 if upload else BODY_LIMIT)
             route = path.split("/")[2:]
             return self.authenticated(db, digest, route, params, data)
 
@@ -400,6 +406,7 @@ class Handler(BaseHTTPRequestHandler):
             cid, sub = route[1], route[2:]
             domain.require_access(db, user, cid, write=writing)
             if method == "GET" and len(sub) == 2 and sub[0] in ("exports", "evidence"):
+                operations.require_capability(db,user,cid,"viewer_exports")
                 if sub[0] == "exports":
                     name, mime, content = exchange.export_case(db, user, cid, sub[1], params.get("record_id"))
                     description = sub[1] + (f" / {params['record_id']}" if params.get("record_id") else "")
@@ -413,13 +420,30 @@ class Handler(BaseHTTPRequestHandler):
         # Authorize release and append its audit atomically after hashing/serialization.
         with transaction(db, write=True):
             user, _ = identity(db, digest)
-            domain.require_access(db, user, cid)
+            operations.require_capability(db,user,cid,"viewer_exports")
             domain.log(db, user, cid, "export.download" if sub[0] == "exports" else "evidence.download", description)
         return download
 
     def case_action(self, db, user, cid, sub, method, params, data):
         if not sub and method == "GET":
             return Reply(domain.snapshot(db, user, cid))
+        if sub == ["review-queue"] and method == "GET":
+            mine = params.get("mine") == "1"
+            return Reply(domain._rows(db, """SELECT r.id,r.title,p.reviewer,p.started_at,p.revision
+                FROM reviews p JOIN records r ON r.case_id=p.case_id AND r.id=p.record_id AND r.revision=p.revision
+                WHERE p.case_id=? AND p.result='planned' AND r.status NOT IN ('closed','resolved')
+                AND (?=0 OR p.reviewer_id=?) ORDER BY p.started_at,p.id LIMIT 25""",(cid,mine,user["id"])))
+        if sub == ["task-board"] and method == "GET":
+            filters = {key: params[key] for key in ("team","assignee") if key in params}
+            return Reply({status:domain.list_records(db,user,cid,dict(filters,kind="task",status=status,limit="5"))
+                          for status in domain.STATUSES})
+        if sub == ["staff"] and method == "GET":
+            return Reply(operations.staff(db,user,cid))
+        if sub == ["settings"]:
+            if method == "GET":
+                return Reply(operations.settings(db,user,cid,params.get("q","")))
+            if method == "PATCH":
+                return Reply(operations.manage(db,user,cid,data))
         if sub == ["records"]:
             if method == "GET":
                 return Reply(domain.list_records(db, user, cid, params))
@@ -432,6 +456,8 @@ class Handler(BaseHTTPRequestHandler):
                     return Reply(domain.get_record(db, user, cid, rid))
                 if method == "PATCH":
                     return Reply(domain.save_record(db, user, cid, data, rid))
+            if sub[2:] == ["review", "recovery"] and method == "POST":
+                return Reply(domain.recover_review(db,user,cid,rid,data))
             if sub[2:] == ["review"] and method == "POST":
                 return Reply(domain.review(db, user, cid, rid, data))
         if sub == ["evidence"] and method == "GET":
@@ -450,6 +476,7 @@ class Handler(BaseHTTPRequestHandler):
             return Reply(exchange.commit_import(db, user, cid, data))
         if sub == ["brief"]:
             if method == "GET":
+                operations.require_capability(db,user,cid,"viewer_brief")
                 return Reply(exchange.get_brief(db, user, cid))
             if method == "PUT":
                 return Reply(exchange.save_brief(db, user, cid, data))
@@ -579,8 +606,17 @@ def parser():
     demo.add_argument("--username", required=True, help="Owner of the synthetic engagement")
     serve = subs.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765)
-    subs.add_parser("backup").add_argument("file", type=Path)
-    subs.add_parser("restore").add_argument("file", type=Path)
+    backup = subs.add_parser("backup")
+    backup.add_argument("file",type=Path)
+    backup.add_argument("--encrypt-to",metavar="KEY_FINGERPRINT")
+    restore = subs.add_parser("restore")
+    restore.add_argument("file",type=Path)
+    restore.add_argument("--encrypted",action="store_true")
+    checkpoint = subs.add_parser("audit-checkpoint")
+    checkpoint.add_argument("--case",dest="case_id",required=True)
+    checkpoint.add_argument("--through",type=int,metavar="EVENT_ID")
+    check = subs.add_parser("check")
+    check.add_argument("--min-free-mib", type=int, default=128)
     return cli
 
 
@@ -598,11 +634,18 @@ def main(argv=None):
         elif args.command == "restore":
             if any(root.iterdir()):
                 fail(409, "Restore requires an empty private destination directory.")
-            exchange.restore(args.file, path)
+            if args.encrypted:
+                from backup_crypto import decrypt_and_restore
+                decrypt_and_restore(args.file,path)
+            else:
+                exchange.restore(args.file, path)
             print(f"Restored {path}")
         else:
             existing_database(path)
             if args.command == "serve":
+                with closing(connect(path)) as db:
+                    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='record_operations'").fetchone():
+                        fail(409,"This database needs a verified backup and restore into a fresh directory.")
                 if not 0 <= args.port <= 65535:
                     fail(400, "Port must be between 0 and 65535.")
                 with make_server(path, args.port) as service:
@@ -611,8 +654,25 @@ def main(argv=None):
                         service.serve_forever()
                     except KeyboardInterrupt:
                         pass
+            elif args.command in ("check","audit-checkpoint"):
+                with closing(connect(path)) as db, transaction(db):
+                    if args.command == "audit-checkpoint":
+                        print(json.dumps(operations.checkpoint(db,args.case_id,args.through),sort_keys=True))
+                    else:
+                        if args.min_free_mib < 0:
+                            fail(400,"Minimum free space cannot be negative.")
+                        db.execute("SELECT 1 FROM record_operations LIMIT 1").fetchone()
+                        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+                        free = shutil.disk_usage(root).free // (1024*1024)
+                        if mode != "wal" or free < args.min_free_mib:
+                            fail(503,"Storage health check failed (journal mode or available space).")
+                        print(json.dumps({"status":"ready","free_mib":free,"journal_mode":mode}))
             elif args.command == "backup":
-                exchange.backup(path, args.file)
+                if args.encrypt_to:
+                    from backup_crypto import encrypt
+                    encrypt(path,args.file,args.encrypt_to)
+                else:
+                    exchange.backup(path,args.file)
                 print(f"Created {args.file}")
             elif args.command in ("add-user", "reset-password"):
                 pwd = read_password(args)

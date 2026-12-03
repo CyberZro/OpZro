@@ -143,6 +143,20 @@ def _stix(payload):
                    team="BlueZro", severity="info", source=ident)
 
 
+def _tickets(payload):
+    """Import a narrow, operator-exported ticket manifest as untrusted observations."""
+    if payload.get("schema") != "opzro.ticket-observations.v1":
+        raise DomainError(400,"Expected an OpZro ticket observations manifest.")
+    for unknown in _array(payload.get("tickets"),"tickets"):
+        ticket = _object(unknown,"ticket")
+        key = _text(ticket.get("id"),"ticket ID",120,True)
+        title = _text(ticket.get("title"),"ticket title",200,True)
+        description = _text(ticket.get("description",""),"ticket description",4000)
+        version = _text(ticket.get("version",""),"ticket version",120)
+        yield dict(key=_canonical([key,version]),kind="task",title=title,details=description or title,
+                   team="BlueZro",severity="info",source=f"External ticket {key}")
+
+
 def _parse_import(data):
     data = _object(data, "Import")
     fmt = _text(data.get("format"), "format", 16, True)
@@ -166,8 +180,9 @@ def _parse_import(data):
             stream = parse_cockpit(payload)
         except ValueError as exc:
             raise DomainError(400, "Invalid OpZro review snapshot.") from exc
-    elif fmt in ("sarif", "stix"):
-        stream = (_sarif if fmt == "sarif" else _stix)(payload)
+    elif fmt in ("sarif","stix","tickets"):
+        parser = {"sarif":_sarif,"stix":_stix,"tickets":_tickets}[fmt]
+        stream = parser(payload)
     else:
         raise DomainError(400, "Unknown import format.")
     rows = []
@@ -328,7 +343,7 @@ def _verify_blob(conn, rowid, size, expected):
 def export_case(conn, user, case_id, fmt, record_id=None):
     case = domain.require_access(conn, user, case_id)
     stem = "OpZro-" + case_id
-    formats = {"json", "csv", "markdown", "handoff", "manifest", "audit", "summary"}
+    formats = {"json", "csv", "markdown", "handoff", "manifest", "audit", "summary","redacted"}
     if fmt not in formats:
         raise DomainError(404, "Unknown report format.")
     if fmt == "handoff":
@@ -338,7 +353,15 @@ def export_case(conn, user, case_id, fmt, record_id=None):
                               (record_id, case_id)).fetchone()
         if not record:
             raise DomainError(404, "Incident unavailable.")
+        from operations import record_meta
+        metadata = record_meta(conn,case_id,record_id)
         parts = ["# OpZro incident handoff\n", _plain(record["id"]), _plain(record["title"])]
+        if metadata["observation_at"]:
+            parts.extend(["## Observation recorded\n",_plain(metadata["observation_at"])])
+        if metadata["assignee"]:
+            parts.extend(["## Assigned operator\n",_plain(metadata["assignee"])])
+        if metadata["due_at"]:
+            parts.extend(["## Follow-up deadline\n",_plain(metadata["due_at"])])
         for label, field in (("Impact", "impact"), ("Last verified observation", "observation"),
                              ("Unknowns", "unknowns"), ("Decision owner", "owner"),
                              ("Next update", "next_update"), ("Status", "status"),
@@ -354,6 +377,11 @@ def export_case(conn, user, case_id, fmt, record_id=None):
     if fmt == "audit":
         events = _rows(conn, "SELECT * FROM audit WHERE case_id=? ORDER BY id", case_id)
         return stem + "-audit.json", "application/json", _json({"case_id": case_id, "events": events})
+    if fmt == "redacted":
+        counts = domain.snapshot(conn,user,case_id)["counts"]
+        # Allowlist aggregate counters. Omit all identifiers and operator-supplied values.
+        data = {key:counts[key] for key in ("records","open_incidents","open_findings","open_tasks","evidence")}
+        return "OpZro-redacted-summary.json","application/json",_json({"schema":"opzro.redacted.v1","counts":data})
     if fmt == "summary":
         counts = domain.snapshot(conn, user, case_id)["counts"]
         lines = ["# OpZro engagement summary\n", _plain(case["title"]), _plain(case["summary"]),
@@ -365,7 +393,10 @@ def export_case(conn, user, case_id, fmt, record_id=None):
         return stem + "-summary.md", "text/markdown; charset=utf-8", ("\n".join(lines) + "\n").encode()
     records = _rows(conn, "SELECT * FROM records WHERE case_id=? ORDER BY created_at,id", case_id)
     if fmt == "json":
-        report = {"schema": "opzro.case.v1", "case": case, "records": records,
+        operations = _rows(conn,"SELECT * FROM record_operations WHERE case_id=? ORDER BY record_id",case_id)
+        for operation in operations:
+            operation["checklist"] = json.loads(operation["checklist"])
+        report = {"schema": "opzro.case.v1", "case": case, "records": records, "operations":operations,
                   "reviews": _rows(conn, "SELECT * FROM reviews WHERE case_id=? ORDER BY id", case_id),
                   "evidence": _rows(conn, f"SELECT {domain.PUBLIC_EVIDENCE} FROM evidence WHERE case_id=? ORDER BY id", case_id),
                   "events": _rows(conn, "SELECT * FROM audit WHERE case_id=? ORDER BY id", case_id)}
@@ -395,12 +426,12 @@ def _schema(conn):
     """))
 
 
-def _verify_database(conn):
+def _verify_database(conn, *, legacy=False):
     from server import init_accounts
     oracle = sqlite3.connect(":memory:")
     try:
         init_accounts(oracle)
-        domain.init_schema(oracle)
+        domain.init_schema(oracle,legacy=legacy)
         init_schema(oracle)
         if _schema(conn) != _schema(oracle):
             raise DomainError(409, "Database schema does not match this OpZro release.")
@@ -438,6 +469,10 @@ def _copy_private(source_file, destination_file, *, restoring):
                 source_conn.execute("PRAGMA trusted_schema=OFF")
                 source_conn.backup(copy, pages=256)
                 copy.execute("PRAGMA trusted_schema=OFF")
+                if restoring and not copy.execute("SELECT 1 FROM sqlite_schema WHERE name='record_operations'").fetchone():
+                    _verify_database(copy,legacy=True)
+                    from operations import SCHEMA
+                    copy.executescript(SCHEMA)
                 _verify_database(copy)
                 copy.execute("PRAGMA journal_mode=DELETE")
                 copy.execute("PRAGMA secure_delete=ON")

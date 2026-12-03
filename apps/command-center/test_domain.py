@@ -26,8 +26,8 @@ class CaseDomainTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
-            CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT UNIQUE,role TEXT);
-            INSERT INTO users VALUES(1,'lead','analyst'),(2,'reviewer','analyst'),
+            CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT UNIQUE,role TEXT,disabled INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO users(id,username,role) VALUES(1,'lead','analyst'),(2,'reviewer','analyst'),
               (3,'observer','viewer'),(4,'outside','analyst'),(5,'admin','admin');""")
         domain.init_schema(self.db)
         self.lead, self.reviewer, self.viewer, self.outside, self.admin = [

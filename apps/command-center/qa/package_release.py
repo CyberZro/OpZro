@@ -6,11 +6,11 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
-    "README.md", "RELEASE.md", "domain.py", "exchange.py", "server.py", "snapshot_import.py",
-    "test_domain.py", "test_exchange.py", "test_server.py", "test_snapshot_import.py",
-    "examples/briefing.stix.json", "examples/cockpit.json", "examples/review.sarif",
+    "README.md", "RELEASE.md", "PILOT.md", "backup_crypto.py", "operations.py", "domain.py", "exchange.py", "server.py", "snapshot_import.py",
+    "test_domain.py", "test_operations.py", "test_exchange.py", "test_server.py", "test_snapshot_import.py",
+    "examples/briefing.stix.json", "examples/ticket-observations.json", "examples/cockpit.json", "examples/review.sarif",
     "static/app.js", "static/brand.svg", "static/index.html", "static/styles.css", "static/tools.css", "static/tools.js",
-    "qa/benchmark.py", "qa/browser_check.py", "qa/package_release.py", "qa/recovery_check.py",
+    "qa/accessibility_check.py", "qa/benchmark.py", "qa/pilot_browser_check.py", "qa/browser_check.py", "qa/package_release.py", "qa/recovery_check.py",
 )
 
 

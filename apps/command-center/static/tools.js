@@ -127,7 +127,7 @@ function caseBase(caseId) {
 }
 
 // Resolve record links through the scoped search API, including older pages.
-function recordPicker(ctx, { kind = '', optional = false, initialRecord = '' } = {}) {
+export function recordPicker(ctx, { kind = '', optional = false, initialRecord = '' } = {}) {
   const isIncident = kind === 'incident';
   const name = isIncident ? 'Incident' : 'Linked record';
   const select = el('select');
@@ -159,10 +159,13 @@ function recordPicker(ctx, { kind = '', optional = false, initialRecord = '' } =
     try {
       const page = await ctx.api(caseBase(ctx.caseId) + '/records?' + params);
       if (token !== generation) return;
+      const retained = select.selectedOptions[0]?.cloneNode(true);
       if (!append) select.replaceChildren(option('', optional ? 'Case only' : 'Choose an incident'));
       for (const row of page.items) select.append(option(row.id, row.title + ' · ' + row.id));
-      if (token === 0 && initialRecord && page.items.some((row) => row.id === initialRecord)) {
-        select.value = initialRecord;
+      if (retained?.value) {
+        if (!Array.from(select.options).some((node) => node.value === retained.value))
+          select.append(retained);
+        select.value = retained.value;
       }
       cursor = page.next_cursor;
       more.hidden = !cursor;
@@ -181,8 +184,7 @@ function recordPicker(ctx, { kind = '', optional = false, initialRecord = '' } =
     generation += 1;
     cursor = null;
     more.hidden = true;
-    select.replaceChildren(option('', optional ? 'Case only' : 'Choose an incident'));
-    select.disabled = !optional;
+    select.disabled = true;
     const token = generation;
     timer = window.setTimeout(() => load(false, token), 140);
   }
@@ -215,7 +217,15 @@ function uploadForm(ctx, onUploaded, recordIdFilter) {
   const submit = button('Store evidence', 'btn primary');
   submit.type = 'submit';
   const feedback = status();
-  const form = el('form', 'tool-form', field('Evidence file', file), pick.node, submit, feedback);
+  const guidance = el(
+    'p',
+    'muted',
+    'Up to 8 MiB per file. The server retains and verifies the original bytes.'
+  );
+  const form = el('form', 'tool-form', field('Evidence file', file), guidance, pick.node, submit, feedback);
+  file.addEventListener('change', () =>
+    message(feedback, file.files[0] ? formatSize(file.files[0].size) + ' selected.' : '')
+  );
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const selected = file.files[0];
@@ -224,11 +234,12 @@ function uploadForm(ctx, onUploaded, recordIdFilter) {
     submit.disabled = true;
     try {
       if (selected.size > MAX_EVIDENCE) throw new Error('Evidence exceeds ' + formatSize(MAX_EVIDENCE) + '.');
-      message(feedback, 'Storing evidence…');
+      message(feedback, 'Reading ' + formatSize(selected.size) + '…');
       const payload = { name: selected.name, data: await fileBase64(selected), record_id: recordId || null };
-      await ctx.api(caseBase(ctx.caseId) + '/evidence', { method: 'POST', body: payload });
+      message(feedback, 'Uploading and verifying original bytes…');
+      const stored = await ctx.api(caseBase(ctx.caseId) + '/evidence', { method: 'POST', body: payload });
       file.value = '';
-      message(feedback, 'Evidence stored.');
+      message(feedback, 'Evidence stored. SHA-256 ' + stored.sha256);
       await onUploaded();
     } catch (error) {
       message(feedback, error.message, true);
@@ -341,13 +352,14 @@ async function evidence(ctx) {
   await load(false);
 }
 
-const MAX_EVIDENCE = 4 * 1024 * 1024;
+const MAX_EVIDENCE = 8 * 1024 * 1024;
 const MAX_IMPORT = 1024 * 1024;
 
 function reports(ctx) {
   const base = caseBase(ctx.caseId);
   const reportTypes = {
     summary: ['Case summary', 'summary.md'],
+    redacted: ['Redacted counts only · JSON', 'redacted-summary.json'],
     markdown: ['Case report · Markdown', 'case.md'],
     json: ['Case records · JSON', 'case.json'],
     csv: ['Case register · CSV', 'register.csv'],
@@ -357,6 +369,21 @@ function reports(ctx) {
   const format = el('select');
   Object.entries(reportTypes).forEach(([key, value]) => format.append(option(key, value[0])));
   const reportFeedback = status();
+  const scope = el('p', 'muted');
+  const inclusion = {
+    summary: 'Case title, summary and totals.',
+    redacted: 'Aggregate counts only. Omits identifiers, contact details and case text.',
+    markdown: 'All register records and case text.',
+    json: 'All case records with reviews, evidence metadata and audit events.',
+    csv: 'Case register fields and free text.',
+    audit: 'Case operator activity, audit descriptions and timestamps.',
+    manifest: 'Evidence metadata and SHA-256 digests verified against original bytes.'
+  };
+  function showScope() {
+    scope.textContent = inclusion[format.value];
+  }
+  format.addEventListener('change', showScope);
+  showScope();
   const get = button('Download report', 'btn primary');
   get.addEventListener('click', async () => {
     const selected = format.value;
@@ -364,11 +391,52 @@ function reports(ctx) {
     message(reportFeedback, 'Preparing download…');
     try {
       await saveDownload(base + '/exports/' + selected, reportTypes[selected][1]);
-      message(reportFeedback, 'Download ready.');
+      message(
+        reportFeedback,
+        selected === 'manifest'
+          ? 'Download ready. All original evidence digests verified.'
+          : 'Download ready.'
+      );
     } catch (error) {
       message(reportFeedback, error.message, true);
     } finally {
       get.disabled = false;
+    }
+  });
+  const printable = el('section', 'printable-report');
+  printable.hidden = true;
+  const preview = button('Preview printable summary');
+  preview.addEventListener('click', async () => {
+    preview.disabled = true;
+    try {
+      const report = await ctx.api(base + '/exports/redacted');
+      const labels = {
+        records: 'Records',
+        open_incidents: 'Open incidents',
+        open_findings: 'Open findings',
+        open_tasks: 'Open tasks',
+        evidence: 'Evidence items'
+      };
+      const list = el('dl', 'definition');
+      for (const [key, label] of Object.entries(labels)) {
+        list.append(el('div', '', el('dt', '', label), el('dd', '', String(report.counts[key]))));
+      }
+      const print = button('Print or save PDF', 'btn primary');
+      print.addEventListener('click', () => window.print());
+      printable.replaceChildren(
+        el('h2', '', 'Redacted engagement summary'),
+        el('p', 'muted', 'Aggregate counts only.'),
+        list,
+        print
+      );
+      printable.hidden = false;
+      const heading = printable.querySelector('h2');
+      heading.tabIndex = -1;
+      heading.focus();
+    } catch (error) {
+      message(reportFeedback, error.message, true);
+    } finally {
+      preview.disabled = false;
     }
   });
   const pick = recordPicker(ctx, { kind: 'incident' });
@@ -387,10 +455,18 @@ function reports(ctx) {
   );
 
   const handoffPanel = panel('Incident handoff', pick.node, handoff, incidentFeedback);
-  const filesPanel = panel('Case reports', field('Report format', format), get, reportFeedback);
+  const filesPanel = panel(
+    'Case reports',
+    field('Report format', format),
+    scope,
+    get,
+    preview,
+    reportFeedback
+  );
   ctx.root.append(
     header('Reports & imports', 'Export scoped case records and review incoming observations.'),
-    el('div', 'tool-grid', filesPanel, handoffPanel)
+    el('div', 'tool-grid', filesPanel, handoffPanel),
+    printable
   );
   if (ctx.user.role !== 'viewer') ctx.root.append(importPanel(ctx));
 }
@@ -440,7 +516,8 @@ function importPanel(ctx) {
   format.append(
     option('sarif', 'SARIF results'),
     option('stix', 'STIX bundle'),
-    option('opzro', 'OpZro cockpit snapshot')
+    option('opzro', 'OpZro cockpit snapshot'),
+    option('tickets', 'Approved ticket observations')
   );
   const source = el('input');
   source.required = true;

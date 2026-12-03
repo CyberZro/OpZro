@@ -1,0 +1,11 @@
+{
+  "schema": "opzro.ticket-observations.v1",
+  "tickets": [
+    {
+      "id": "TRAIN-17",
+      "title": "Review synthetic alert routing",
+      "description": "Fictional exercise ticket. Confirm the expected delivery receipt is recorded.",
+      "version": "1"
+    }
+  ]
+}

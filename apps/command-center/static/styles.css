@@ -1472,3 +1472,105 @@ input[type='checkbox'] {
     display: none;
   }
 }
+
+.mobile-scope-name {
+  display: none;
+}
+.view-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 15px 0;
+}
+.check-field,
+.conflict-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.conflict-choice {
+  margin-block: 8px;
+}
+.record-operations {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.record-operations summary {
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+.dialog > form {
+  display: grid;
+  max-height: calc(100dvh - 46px);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.dialog-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.dialog-foot .btn {
+  white-space: normal;
+}
+.board-grid.compact {
+  grid-template-columns: minmax(0, 1fr);
+}
+.task-tile {
+  display: grid;
+  gap: 4px;
+}
+.task-tile > button {
+  justify-self: start;
+}
+.danger-text {
+  color: #ffad9f;
+}
+@media (max-width: 800px) {
+  .topbar {
+    flex-wrap: wrap;
+  }
+  .mobile-scope-name {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+  }
+}
+.printable-report {
+  padding: 16px 20px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+@media print {
+  body:has(.printable-report:not([hidden])) {
+    background: white;
+    color: black;
+  }
+  body:has(.printable-report:not([hidden])) :is(.rail, .topbar, #notice, .skip),
+  body:has(.printable-report:not([hidden])) .tool-view > :not(.printable-report),
+  .printable-report:not([hidden]) button {
+    display: none !important;
+  }
+  body:has(.printable-report:not([hidden])) :is(.shell, .screen, .content, .page, .tool-view) {
+    display: block;
+    min-height: 0;
+    padding: 0;
+    background: white;
+  }
+  .printable-report:not([hidden]),
+  .printable-report:not([hidden]) * {
+    color: black;
+  }
+  .printable-report:not([hidden]) {
+    border: 0;
+  }
+}
+
+.audit-record-link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

@@ -15,7 +15,7 @@ STATUSES = ("open", "in_progress", "in_review", "resolved", "closed", "blocked")
 PREFIX = dict(zip(KINDS, ("FND", "INC", "TSK", "INT", "RUL", "HOF")))
 CLOSED = ("closed", "resolved")
 PUBLIC_EVIDENCE = "id,case_id,record_id,name,size,sha256,created_at,actor"
-MAX_EVIDENCE = 4 * 1024 * 1024
+MAX_EVIDENCE = 8 * 1024 * 1024
 TEXT_LIMITS = {"title": 200, "owner": 160, "details": 16000, "impact": 4000,
                "observation": 4000, "unknowns": 4000, "next_update": 200, "source": 900}
 PRIORITY = "CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END"
@@ -61,7 +61,7 @@ def _body(value):
         raise DomainError(400, "An object is required.")
 
 
-def init_schema(conn):
+def init_schema(conn, *, legacy=False):
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS domain_settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
     INSERT OR IGNORE INTO domain_settings VALUES('cursor_key',randomblob(32));
@@ -113,6 +113,9 @@ def init_schema(conn):
     CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
       BEGIN SELECT RAISE(ABORT,'audit history is append-only'); END;
     """)
+    if not legacy:
+        from operations import SCHEMA
+        conn.executescript(SCHEMA)
 
 
 def log(conn, user, case_id, action, detail, *, evidence=None):
@@ -182,8 +185,14 @@ def _evidence_list(conn, case_id, record_id=None, limit=12):
 
 
 def get_record(conn, user, case_id, record_id):
-    require_access(conn, user, case_id)
+    from operations import record_meta
+    case = require_access(conn, user, case_id)
     row = _record(conn, case_id, record_id)
+    row["operations"] = record_meta(conn, case_id, record_id)
+    row["can_manage_review"] = user["role"] == "admin" or user["role"] == "analyst" and user["id"] == case["owner_id"]
+    row["timeline"] = _rows(conn, """SELECT id,actor,action,detail,created_at FROM audit
+        WHERE case_id=? AND substr(detail,1,?)=? ORDER BY id DESC LIMIT 30""",
+        (case_id,len(record_id)+3,record_id+" · "))
     row["evidence"] = _evidence_list(conn, case_id, record_id, -1)
     row["reviews"] = _rows(conn, "SELECT * FROM reviews WHERE case_id=? AND record_id=? ORDER BY id DESC",
                           (case_id, record_id))
@@ -202,9 +211,11 @@ def _version(data, record):
 
 
 def _closure(conn, case_id, record):
-    rows = _rows(conn, """SELECT * FROM reviews WHERE case_id=? AND record_id=? AND revision=?
+    rows = _rows(conn, """SELECT * FROM reviews WHERE case_id=? AND record_id=? AND revision=? AND result!='cancelled'
         ORDER BY completion_event DESC,id DESC""", (case_id, record["id"], record["revision"]))
-    if not rows or rows[0]["result"] != "pass" or any(r["result"] == "planned" for r in rows):
+    if any(row["result"] == "planned" for row in rows):
+        raise DomainError(409, "Finish, cancel, or reassign unfinished reviews on this revision before closure.")
+    if not rows or rows[0]["result"] != "pass":
         raise DomainError(409, "Closure requires an independent passing review of this revision.")
     latest = rows[0]
     if latest["reviewer_id"] in (record["created_by"], record["updated_by"]):
@@ -213,6 +224,7 @@ def _closure(conn, case_id, record):
 
 
 def save_record(conn, user, case_id, data, record_id=None):
+    from operations import prepare_meta, save_meta
     require_access(conn, user, case_id, write=True)
     _body(data)
     old = _record(conn, case_id, record_id) if record_id is not None else None
@@ -233,11 +245,12 @@ def save_record(conn, user, case_id, data, record_id=None):
             raise DomainError(400, "A record cannot link to itself.")
         _record(conn, case_id, linked)
     values["linked_id"] = linked
+    operation_values, operation_changed = prepare_meta(conn, case_id, record_id, data)
     verified_revision = None
     if values["kind"] == "finding" and values["status"] in CLOSED:
         if not old:
             raise DomainError(409, "New findings require review before closure.")
-        if any(values[k] != old[k] for k in values if k != "status"):
+        if operation_changed or any(values[k] != old[k] for k in values if k != "status"):
             raise DomainError(409, "Reopen the finding and review the revised content before closure.")
         if old["status"] not in CLOSED:
             _closure(conn, case_id, old)
@@ -245,6 +258,9 @@ def save_record(conn, user, case_id, data, record_id=None):
         else:
             raise DomainError(409, "Reopen this finding before making changes.")
     now = _utc()
+    observation_changed = values["observation"] != (old["observation"] if old else "")
+    if observation_changed:
+        operation_values["observation_at"] = now if values["observation"] else ""
     values.update(updated_by=user["id"], updated_at=now, validated_revision=verified_revision)
     if old:
         values["revision"] = old["revision"] + 1
@@ -261,6 +277,8 @@ def save_record(conn, user, case_id, data, record_id=None):
         slots = ",".join("?" for _ in values)
         conn.execute(f"INSERT INTO records({columns}) VALUES({slots})", tuple(values.values()))
         action = "record.created"
+    if operation_changed or observation_changed:
+        save_meta(conn,case_id,record_id,operation_values)
     log(conn, user, case_id, action, f"{record_id} · {values['title']} · r{values['revision']}")
     return _record(conn, case_id, record_id)
 
@@ -273,13 +291,13 @@ def add_evidence(conn, user, case_id, data):
         raise DomainError(400, "Supply a file name without path or control characters.")
     raw = data.get("content_base64")
     if not isinstance(raw, str) or len(raw) > 4 * ((MAX_EVIDENCE + 2) // 3):
-        raise DomainError(400, "Evidence must be a base64 file of at most 4 MiB.")
+        raise DomainError(400, "Evidence must be a base64 file of at most 8 MiB.")
     try:
         content = base64.b64decode(raw, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise DomainError(400, "Invalid base64 evidence.") from exc
     if len(content) > MAX_EVIDENCE:
-        raise DomainError(400, "Evidence exceeds 4 MiB.")
+        raise DomainError(400, "Evidence exceeds 8 MiB.")
     linked = data.get("record_id")
     if linked is not None:
         linked = _text(linked, 100, "record id") or None
@@ -379,6 +397,44 @@ def review(conn, user, case_id, record_id, data):
     return get_record(conn, user, case_id, record_id)
 
 
+def recover_review(conn, user, case_id, record_id, data):
+    from operations import _staff
+    case = require_access(conn, user, case_id, write=True)
+    record = _record(conn,case_id,record_id)
+    _version(data,record)
+    if record["kind"] != "finding" or record["status"] in CLOSED:
+        raise DomainError(409,"Choose an open finding.")
+    review_id = data.get("review_id")
+    if type(review_id) is not int or review_id <= 0:
+        raise DomainError(400,"Choose a pending review.")
+    plan = conn.execute("""SELECT * FROM reviews WHERE case_id=? AND record_id=? AND id=? AND result='planned'""",
+                       (case_id,record_id,review_id)).fetchone()
+    if plan is None:
+        raise DomainError(409,"The plan was already completed or cancelled.")
+    action = _enum(data.get("action"),("cancel","reassign"),"review action")
+    manages = user["role"] == "admin" or user["id"] == case["owner_id"]
+    if not manages and (action == "reassign" or user["id"] != plan["reviewer_id"]):
+        raise DomainError(403,"Only the engagement owner or an administrator can manage another operator's plan.")
+    reason = _text(data.get("reason"),500,"recovery reason",True)
+    target = None
+    if action == "reassign":
+        target = _staff(conn,case_id,data.get("assignee_id"),mutating=True)
+        if target["id"] in (record["created_by"],record["updated_by"],plan["reviewer_id"]):
+            raise DomainError(409,"Select a different independent reviewer.")
+        if conn.execute("""SELECT 1 FROM reviews WHERE case_id=? AND record_id=? AND revision=?
+            AND reviewer_id=? AND result='planned'""",(case_id,record_id,record["revision"],target["id"])).fetchone():
+            raise DomainError(409,"This reviewer already has an open plan on this revision.")
+    event = log(conn,user,case_id,"review.cancelled",f"{record_id} · {plan['reviewer']} · r{plan['revision']} · {reason}")
+    conn.execute("""UPDATE reviews SET result='cancelled',observed=?,finished_at=?,completion_event=? WHERE id=?""",
+                 (reason,_utc(),event,review_id))
+    if target:
+        conn.execute("""INSERT INTO reviews(case_id,record_id,revision,reviewer_id,reviewer,result,expected,started_at)
+                        VALUES(?,?,?,?,?,'planned',?,?)""",
+                     (case_id,record_id,record["revision"],target["id"],target["username"],plan["expected"],_utc()))
+        log(conn,user,case_id,"review.reassigned",f"{record_id} · {target['username']} · r{record['revision']}")
+    return get_record(conn,user,case_id,record_id)
+
+
 def _arg(params, key, default=""):
     value = params.get(key, default)
     if isinstance(value, list):
@@ -430,22 +486,30 @@ def _page(conn, case_id, params, table, projection, order, clauses, values):
     where = "case_id=?" + "".join(" AND " + clause for clause in clauses)
     args = [case_id, *values]
     total = conn.execute(f"SELECT count(*) FROM {table} WHERE {where}", args).fetchone()[0]
-    scope = hashlib.sha256(json.dumps([table, where, args], ensure_ascii=True).encode()).hexdigest()
+    scope = hashlib.sha256(json.dumps([table, order, where, args], ensure_ascii=True).encode()).hexdigest()
     cursor = _arg(params, "cursor")
-    if cursor:
-        pos = _position(conn, cursor, scope, order)
+    before = _arg(params, "before")
+    if before and cursor:
+        raise DomainError(400,"Use one paging direction.")
+    if before or cursor:
+        pos = _position(conn, before or cursor, scope, order)
         keys = ",".join(order)
         marks = ",".join("?" for _ in order)
-        where += f" AND ({keys}) < ({marks})"
+        comparison = ">" if before else "<"
+        where += f" AND ({keys}) {comparison} ({marks})"
         args.extend(pos)
-    sort = ",".join(k + " DESC" for k in order)
+    direction = " ASC" if before else " DESC"
+    sort = ",".join(k + direction for k in order)
     rows = _rows(conn, f"SELECT {projection} FROM {table} WHERE {where} ORDER BY {sort} LIMIT ?",
                  (*args, limit + 1))
-    following = None
-    if len(rows) > limit:
+    extra = len(rows) > limit
+    if extra:
         rows.pop()
-        following = _token(conn, scope, [rows[-1][k] for k in order])
-    return {"items": rows, "next_cursor": following, "total": total}
+    if before:
+        rows.reverse()
+    following = _token(conn,scope,[rows[-1][k] for k in order]) if rows and (before or extra) else None
+    previous = _token(conn,scope,[rows[0][k] for k in order]) if rows and (cursor or before and extra) else None
+    return {"items": rows, "next_cursor": following, "previous_cursor": previous, "total": total}
 
 
 def _search(params, fields, clauses, args):
@@ -473,14 +537,55 @@ def list_records(conn, user, case_id, params):
             args.append(_enum(value, options, key))
     _search(params, ("id", "title", "team", "owner", "details", "impact", "observation",
                      "unknowns", "source", "next_update", "linked_id"), clauses, args)
-    return _page(conn, case_id, params, "records", "*", ("updated_at", "id"), clauses, args)
+    assigned = _arg(params,"assignee")
+    if assigned:
+        if assigned == "me":
+            assigned = str(user["id"])
+        if not isinstance(assigned,str) or not re.fullmatch(r"[1-9][0-9]{0,11}",assigned):
+            raise DomainError(400,"Choose a valid assignee filter.")
+        clauses.append("id IN (SELECT record_id FROM record_operations WHERE case_id=? AND assignee_id=?)")
+        args.extend((case_id,int(assigned)))
+    sort = _arg(params,"sort","updated")
+    _enum(sort,("updated","title"),"sort order")
+    order = ("title","id") if sort == "title" else ("updated_at","id")
+    result = _page(conn,case_id,params,"records","*",order,clauses,args)
+    if result["items"]:
+        ids = [row["id"] for row in result["items"]]
+        marks = ",".join("?" for _ in ids)
+        operators = _rows(conn,f"""SELECT o.record_id,o.assignee_id,u.username AS assignee,o.due_at,o.blocked_reason
+            FROM record_operations o LEFT JOIN users u ON u.id=o.assignee_id
+            WHERE o.case_id=? AND o.record_id IN ({marks})""",(case_id,*ids))
+        metadata = {op.pop("record_id"):op for op in operators}
+        for row in result["items"]:
+            row.update(metadata.get(row["id"],{}))
+    return result
 
 
 def audit_page(conn, user, case_id, params):
     require_access(conn, user, case_id)
     clauses, args = [], []
     _search(params, ("actor", "action", "detail"), clauses, args)
-    return _page(conn, case_id, params, "audit", "*", ("id",), clauses, args)
+    for field in ("actor","action"):
+        value = _text(_arg(params,field),100,field)
+        if value:
+            clauses.append(field+"=? COLLATE NOCASE")
+            args.append(value)
+    for key,operator in (("since",">="),("until","<")):
+        value = _arg(params,key)
+        if value:
+            if not isinstance(value,str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",value):
+                raise DomainError(400,"Use an audit date in YYYY-MM-DD format.")
+            try:
+                datetime.strptime(value,"%Y-%m-%d")
+            except ValueError as err:
+                raise DomainError(400,"Choose a valid audit date.") from err
+            clauses.append("created_at"+operator+"?")
+            args.append(value+"T00:00:00.000000Z")
+    result = _page(conn,case_id,params,"audit","*",("id",),clauses,args)
+    for row in result["items"]:
+        match = re.match(r"^(?:FND|INC|TSK|INT|RUL|HOF)-[a-f0-9]{16}(?= · )",row["detail"])
+        row["record_id"] = match.group() if match and row["action"].startswith(("record.","review.")) else None
+    return result
 
 
 def evidence_page(conn, user, case_id, params):
@@ -513,10 +618,14 @@ def snapshot(conn, user, case_id):
     priority_sql = f"SELECT * FROM records WHERE case_id=? AND {OPEN_SQL}"
     priority_order = f" ORDER BY {PRIORITY},updated_at DESC,id DESC"
     priority = _rows(conn, priority_sql + priority_order + " LIMIT 5", (case_id,))
-    incidents = _rows(conn, priority_sql + " AND kind='incident'" + priority_order + " LIMIT 1", (case_id,))
+    incidents = _rows(conn, priority_sql + " AND kind='incident'" + priority_order + " LIMIT 5", (case_id,))
+    from operations import record_meta
+    for incident in incidents:
+        incident["operations"] = record_meta(conn,case_id,incident["id"])
     return {"case": case, "counts": counts, "recent_records": recent, "priority": priority,
             "recent_audit": _rows(conn, "SELECT * FROM audit WHERE case_id=? ORDER BY id DESC LIMIT 8", (case_id,)),
-            "evidence": _evidence_list(conn, case_id), "active_incident": incidents[0] if incidents else None}
+            "evidence": _evidence_list(conn, case_id), "active_incident": incidents[0] if incidents else None,
+            "active_incidents": incidents}
 
 
 def seed_case(conn, user):
