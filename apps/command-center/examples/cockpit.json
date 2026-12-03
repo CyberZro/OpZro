@@ -1,0 +1,27 @@
+{
+  "engagementId": "2d092ccd-59fb-4b7a-8c3f-fbdcd3be9731",
+  "nodes": [],
+  "edges": [],
+  "findings": [
+    {
+      "id": "F-091",
+      "engagement_id": "2d092ccd-59fb-4b7a-8c3f-fbdcd3be9731",
+      "title": "Missing artifact retention control",
+      "confidence_score": 0.97,
+      "cvss_score": 4.3,
+      "status": "CONFIRMED"
+    }
+  ],
+  "tasks": [
+    {
+      "task": {
+        "id": "T-021",
+        "engagement_id": "2d092ccd-59fb-4b7a-8c3f-fbdcd3be9731",
+        "mode": "MANUAL_ONLY",
+        "status": "QUEUED"
+      },
+      "title": "Review retention settings"
+    }
+  ],
+  "proposals": []
+}

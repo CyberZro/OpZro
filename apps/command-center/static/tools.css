@@ -1,0 +1,238 @@
+.tool-view {
+  min-width: 0;
+  display: grid;
+  gap: 1.1rem;
+}
+.tool-view [hidden] {
+  display: none !important;
+}
+.tool-pagehead h1,
+.tool-panel h2 {
+  margin: 0;
+}
+.tool-pagehead p {
+  margin: 0.5rem 0 0;
+  max-width: 68ch;
+}
+.tool-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+.tool-panel {
+  min-width: 0;
+}
+.tool-panel .panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.7rem;
+}
+.tool-panel-body,
+.tool-form {
+  display: grid;
+  align-items: start;
+  gap: 0.95rem;
+}
+.tool-form > .btn,
+.tool-panel-body > .btn,
+.tool-picker > .btn {
+  justify-self: start;
+}
+.tool-field {
+  display: grid;
+  min-width: 0;
+  gap: 0.45rem;
+}
+.tool-field :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+}
+.tool-field textarea {
+  resize: vertical;
+  min-height: 6rem;
+}
+.tool-form input[type='file'] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tool-form input::file-selector-button {
+  font: inherit;
+  margin-right: 0.65rem;
+  padding: 0.37rem 0.65rem;
+  border: 1px solid #405258;
+  border-radius: 0.3rem;
+  color: #dbe7e6;
+  background: #26363b;
+  cursor: pointer;
+}
+.tool-picker,
+.tool-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem 1.2rem;
+}
+.tool-picker {
+  align-items: end;
+}
+.tool-picker .tool-feedback {
+  grid-column: 1 / -1;
+}
+.tool-feedback {
+  font-size: 0.88rem;
+  margin: 0;
+  color: #9ee3c6;
+  overflow-wrap: anywhere;
+}
+.tool-feedback:empty {
+  display: none;
+}
+.tool-feedback.tool-error {
+  color: #ffbcb7;
+}
+.tool-disclosure {
+  padding: 0.9rem 1rem;
+  border: 1px solid #334249;
+  border-radius: 0.5rem;
+  background: #182227;
+}
+.tool-disclosure summary,
+.tool-digest summary {
+  cursor: pointer;
+}
+.tool-disclosure summary {
+  width: fit-content;
+  font-weight: 650;
+}
+.tool-disclosure[open] .tool-form {
+  margin-top: 1rem;
+}
+.tool-evidence-list,
+.tool-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tool-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(7rem, 0.65fr) auto;
+  align-items: start;
+  gap: 0.75rem 1rem;
+  padding: 0.9rem 0;
+  border-bottom: 1px solid #324047;
+}
+.tool-file:first-child {
+  padding-top: 0;
+}
+.tool-file:last-child {
+  border-bottom: 0;
+}
+.tool-file-info {
+  display: grid;
+  gap: 0.3rem;
+  overflow-wrap: anywhere;
+}
+.tool-file-info .muted,
+.tool-record-link,
+.tool-digest,
+.tool-hash {
+  font-size: 0.84rem;
+}
+.tool-digest summary {
+  width: fit-content;
+}
+.tool-hash {
+  display: block;
+  margin-top: 0.5rem;
+  overflow-wrap: anywhere;
+}
+.tool-files li {
+  overflow-wrap: anywhere;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid #324047;
+}
+.tool-files li:last-child {
+  border-bottom: 0;
+}
+.tool-files strong,
+.tool-files small {
+  display: block;
+}
+.tool-files small {
+  color: #acb9bc;
+  margin-top: 0.25rem;
+}
+.tool-preview {
+  display: grid;
+  gap: 0.75rem;
+}
+.tool-preview-item summary {
+  cursor: pointer;
+  font-weight: 620;
+}
+.tool-preview-item .tool-observation {
+  white-space: pre-wrap;
+  margin-top: 0.55rem;
+}
+.tool-receipt {
+  padding: 1rem;
+  border: 1px solid #385650;
+  border-radius: 0.5rem;
+  background: #172a28;
+  display: grid;
+  gap: 0.75rem;
+}
+.tool-receipt :is(h3, p),
+.tool-panel-body > p {
+  margin: 0;
+}
+.tool-receipt .btn {
+  justify-self: start;
+}
+.tool-brief-list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+.tool-brief-list > div {
+  display: grid;
+  grid-template-columns: minmax(7rem, 0.5fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.5rem 1rem;
+  padding: 0.8rem 0;
+  border-bottom: 1px solid #324047;
+}
+.tool-brief-list > div:last-child {
+  border-bottom: 0;
+}
+.tool-brief-list dt {
+  color: #acb9bc;
+}
+.tool-brief-list dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .tool-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tool-file {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .tool-file .tool-digest {
+    grid-column: 1;
+  }
+  .tool-file > .btn {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+@media (max-width: 500px) {
+  .tool-picker {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tool-brief-list > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
