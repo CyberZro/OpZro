@@ -22,7 +22,7 @@ function describeError(error: unknown): string {
 }
 
 function AttachmentPanel() {
-  const { attach, mode, showSample, stop } = useWorkspace()
+  const { attach, mode, showSample, snapshot, stop } = useWorkspace()
   const [value, setValue] = useState('')
   const [error, setError] = useState<string | null>(null)
 
@@ -36,6 +36,17 @@ function AttachmentPanel() {
     }
     setError(null)
     attach(id)
+  }
+
+  function exportCaseIntake() {
+    if (!snapshot) return
+    const intake = {
+      engagementId: snapshot.engagementId,
+      nodes: [], edges: [], proposals: [],
+      findings: snapshot.findings,
+      tasks: snapshot.tasks.map(({ task, title }) => ({ task, title })),
+    }
+    downloadJson(`opzro-${mode}-${snapshot.engagementId}.json`, JSON.stringify(intake))
   }
 
   return (
@@ -58,6 +69,12 @@ function AttachmentPanel() {
             disabled={stop.isPending}>Open sample</button>}
         </div>
       </form>
+      {snapshot && <div className="cockpit-create">
+        <button className="button button--secondary" type="button" onClick={exportCaseIntake}>
+          Export to OpZro
+        </button>
+        <p className="muted">Import these {mode === 'sample' ? 'synthetic' : 'snapshot'} findings and tasks in the private command center.</p>
+      </div>}
       <div className="cockpit-create">
         <button className="button button--secondary" type="button" disabled aria-describedby="create-blocker">Create engagement</button>
         <p id="create-blocker" className="muted">Engagement creation requires an orchestrator endpoint.</p>

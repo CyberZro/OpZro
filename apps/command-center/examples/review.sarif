@@ -1,0 +1,12 @@
+{
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {"driver": {"name": "CyberZro configuration review"}},
+    "results": [{
+      "ruleId": "AUDIT-RETENTION",
+      "level": "warning",
+      "message": {"text": "Synthetic archive retains audit events for fewer days than the engagement requires."},
+      "locations": [{"physicalLocation": {"artifactLocation": {"uri": "training/archive-policy.yaml"}, "region": {"startLine": 12}}}]
+    }]
+  }]
+}
