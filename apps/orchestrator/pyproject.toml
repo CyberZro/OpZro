@@ -24,7 +24,6 @@ test = ["httpx>=0.27,<1", "hypothesis>=6", "mypy>=1.11", "pytest>=8"]
 redops-contracts = { path = "../../packages/contracts-py" }
 
 [tool.setuptools]
-py-modules = ["main", "deps", "engagements", "finding_promotions", "ledger", "audit_delivery", "signatures", "state_machine"]
 py-modules = [
     "main", "deps", "engagements", "ledger", "audit_delivery", "signatures", "state_machine",
     "transition_auth", "finding_promotions",

@@ -77,10 +77,6 @@ class Database:
         evidence_sha256 = "a" * 64
         with self.connect() as conn:
             previous = "0" * 64
-            evidence_event = {
-                "event_id": str(uuid4()), "engagement_id": str(engagement_id),
-                "occurred_at": occurred_at, "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",
-                "event_type": "EVIDENCE_FIXTURE", "payload": {"synthetic": True},
             capture_event = {
                 "event_id": str(uuid4()), "engagement_id": str(engagement_id),
                 "occurred_at": occurred_at, "actor_kind": "SYSTEM", "actor_id": "scoped-proxy",

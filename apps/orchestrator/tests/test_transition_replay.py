@@ -51,11 +51,9 @@ def test_signed_reset_replay_after_another_halt_has_no_writes(urls: tuple[str, s
                      operator_killswitch_token="test-operator-killswitch")
     with TestClient(app) as client, psycopg.connect(database, autocommit=True) as reader:
         path = f"/engagements/{engagement}"
-        assert client.post(f"{path}/killswitch").status_code == 200
-        event = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key, roe_hash)
         stop_headers = {"Authorization": "Bearer test-operator-killswitch"}
         assert client.post(f"{path}/killswitch", headers=stop_headers).status_code == 200
-        event = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key)
+        event = signed_lock(engagement, EngagementState.HALTED_KILLSWITCH, key, roe_hash)
         assert client.post(f"{path}/transition", json=event.model_dump(mode="json")).status_code == 200
         assert client.post(f"{path}/killswitch", headers=stop_headers).status_code == 200
         before = read_ledger(reader, engagement, 0)

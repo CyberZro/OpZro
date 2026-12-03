@@ -34,8 +34,6 @@ use tokio_rustls::{
 use uuid::Uuid;
 
 const ID: &str = "fb66cc64-81d2-4a0e-94db-324575c967c1";
-const PLAN_ID: &str = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1";
-const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 const LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
@@ -115,12 +113,18 @@ struct Observed {
     killswitch_epoch: u64,
     halt_after_reservation: bool,
     stop_sender: Option<tokio::sync::mpsc::UnboundedSender<Uuid>>,
-    manifest_hash: String,
-    authority_checks: usize,
-    pause_on_final_admission: bool,
     hold_evidence: bool,
     evidence_started: bool,
     evidence_release: Arc<tokio::sync::Notify>,
+    manifest_hash: String,
+    admission_checks: usize,
+    authority_checks: usize,
+    /// validation-admission answers 423 once this many checks have been served.
+    pause_after_admission_checks: Option<usize>,
+    /// Replace the authority digest with this JSON value (null, malformed, other).
+    authority_digest: Option<Value>,
+    /// Serve a different digest once this many authority checks have been served.
+    stale_authority_after: Option<usize>,
     stall_origin: bool,
     origin_closed: bool,
 }
@@ -138,55 +142,63 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
+                    "state"
+                        if wire.line.contains("/state ")
+                            || wire.line.contains("/validation-admission ") =>
+                    {
+                        let admission = wire.line.contains("/validation-admission ");
+                        if admission {
+                            state.admission_checks += 1;
+                        }
+                        if admission
+                            && state
+                                .pause_after_admission_checks
+                                .is_some_and(|served| state.admission_checks > served)
+                        {
+                            (
+                                423,
+                                json!({"reason":"ACTIVE_VALIDATION_PAUSED"})
+                                    .to_string()
+                                    .into_bytes(),
+                            )
+                        } else {
+                            headers
+                                .push(("X-Killswitch-Epoch", state.killswitch_epoch.to_string()));
+                            (
+                                200,
+                                json!({"state":state.control_state.clone(),"approval":{
+                                    "plan_id":"bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+                                    "plan_hash":"ab".repeat(32),"action":{}
+                                }})
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        }
+                    }
                     "state" if wire.line.contains("/authority ") => {
                         assert_eq!(
                             wire.header("Authorization"),
                             Some("Bearer forwarding-fixture")
                         );
-                        (
-                            200,
-                            json!({
-                                "state":"CONTROLLED_VALIDATION",
-                                "roe_manifest_hash":state.manifest_hash.clone(),
-                            })
-                            .to_string()
-                            .into_bytes(),
                         state.authority_checks += 1;
-                        let authority_state = if state.pause_on_final_admission
-                            && state.authority_checks > 1
+                        let digest = if state
+                            .stale_authority_after
+                            .is_some_and(|served| state.authority_checks > served)
                         {
-                            "CONTROLLED_VALIDATION"
+                            json!("0".repeat(64))
+                        } else if let Some(digest) = &state.authority_digest {
+                            digest.clone()
                         } else {
-                            "EVIDENCE_VERIFICATION"
+                            json!(state.manifest_hash.clone())
                         };
                         (
                             200,
                             json!({
-                                "state":authority_state,
-                                "roe_manifest_hash":state.manifest_hash.clone(),
+                                "state":state.control_state.clone(),
+                                "roe_manifest_hash":digest,
                             })
                             .to_string()
                             .into_bytes(),
-                    ),
-                    "state" if wire.line.contains("/active-plan ") => (
-                        200,
-                        json!({"plan":{"id":PLAN_ID},"approved_plan_hash":PLAN_HASH})
-                            .to_string()
-                            .into_bytes(),
-                    ),
-                    "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
-                        headers.push((
-                            "X-Killswitch-Epoch",
-                            state.killswitch_epoch.to_string(),
-                        ));
-                        (
-                            200,
-                            json!({"state":state.control_state.clone(),"approval":{
-                                "plan_id":"bf5af540-147a-4976-844b-3f2b3ce5e4fd",
-                                "plan_hash":"ab".repeat(32),"action":{}
-                            }})
-                                .to_string()
-                                .into_bytes(),
                         )
                     }
                     "state" => {
@@ -209,6 +221,10 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     }
                     "policy" => {
                         assert_eq!(wire.line, "POST /evaluate HTTP/1.1");
+                        assert_eq!(
+                            wire.header("Authorization"),
+                            Some("Bearer forwarding-fixture")
+                        );
                         let evaluation: Value = serde_json::from_slice(&wire.body).unwrap();
                         headers.push((
                             "X-Policy-Plan-ID",
@@ -216,16 +232,12 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                         ));
                         headers.push((
                             "X-Policy-Plan-Hash",
-                            evaluation["approved_plan_hash"].as_str().unwrap().to_owned(),
+                            evaluation["approved_plan_hash"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
                         ));
                         state.evaluations.push(evaluation);
-                        assert_eq!(
-                            wire.header("Authorization"),
-                            Some("Bearer forwarding-fixture")
-                        );
-                        state
-                            .evaluations
-                            .push(serde_json::from_slice(&wire.body).unwrap());
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
                         let active = state.receipts.len();
@@ -598,8 +610,6 @@ impl Fixture {
             path.split('?').next().unwrap()
         );
         assert_eq!(state.evaluations[0]["request"]["path_and_query"], path);
-        assert_eq!(state.evaluations[0]["request"]["approved_plan_id"], PLAN_ID);
-        assert_eq!(state.evaluations[0]["request"]["approved_plan_hash"], PLAN_HASH);
         assert_eq!(state.evaluations[0]["request"]["headers"], json!([]));
         assert_eq!(
             state.evaluations[0]["request"]["body_sha256"],
@@ -609,10 +619,7 @@ impl Fixture {
             state.evaluations[0]["approved_plan_id"],
             "bf5af540-147a-4976-844b-3f2b3ce5e4fd",
         );
-        assert_eq!(
-            state.evaluations[0]["approved_plan_hash"],
-            "ab".repeat(32),
-        );
+        assert_eq!(state.evaluations[0]["approved_plan_hash"], "ab".repeat(32),);
         assert_eq!(
             state.evaluations[0]["request"]["request_digest"]
                 .as_str()
@@ -666,30 +673,96 @@ async fn plain_http_roundtrip_injects_attribution_and_confirms_evidence_and_comp
     }).await.unwrap();
 }
 
+async fn send_get(fixture: &Fixture, path: &str) -> Wire {
+    let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET http://{}{path} HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\n{}Connection: close\r\n\r\n",
+                fixture.origin,
+                fixture.origin,
+                proxy_auth::header(ID),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    read_wire(&mut BufReader::new(stream)).await
+}
+
+fn assert_no_policy_or_origin(state: &Observed) {
+    assert!(state.evaluations.is_empty(), "M3 was asked to reserve");
+    assert!(state.receipts.is_empty());
+    assert!(state.origins.is_empty());
+    assert_eq!(state.origin_connections, 0);
+}
+
 #[tokio::test]
-async fn final_admission_recheck_keeps_matching_active_validation_paused() {
+async fn paused_admission_never_requests_the_manifest_authority() {
     timeout(LIMIT, async {
         let fixture = Fixture::start(None, false).await;
-        fixture.seen.lock().unwrap().pause_on_final_admission = true;
-        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
-        stream
-            .write_all(
-                format!(
-                    "GET http://{}/paused HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",
-                    fixture.origin, fixture.origin,
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let response = read_wire(&mut BufReader::new(stream)).await;
+        fixture.seen.lock().unwrap().pause_after_admission_checks = Some(0);
+        let response = send_get(&fixture, "/paused").await;
         assert!(response.line.contains("412"), "{response:?}");
         let state = fixture.seen.lock().unwrap();
+        assert_eq!(state.admission_checks, 1);
+        assert_eq!(
+            state.authority_checks, 0,
+            "the ADR-0021 pause must win first"
+        );
+        assert_no_policy_or_origin(&state);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn absent_or_mismatched_manifest_digest_is_denied_before_policy() {
+    for digest in [json!(null), json!("0".repeat(64)), json!("not-a-digest")] {
+        timeout(LIMIT, async {
+            let fixture = Fixture::start(None, false).await;
+            fixture.seen.lock().unwrap().authority_digest = Some(digest.clone());
+            let response = send_get(&fixture, "/digest").await;
+            assert!(response.line.contains("503"), "{digest}: {response:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap()["reason"],
+                "STATE_UNAVAILABLE"
+            );
+            let state = fixture.seen.lock().unwrap();
+            assert_eq!(state.authority_checks, 1);
+            assert_no_policy_or_origin(&state);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pre_reservation_recheck_denies_a_pause_after_the_listener_check() {
+    timeout(LIMIT, async {
+        let fixture = Fixture::start(None, false).await;
+        fixture.seen.lock().unwrap().pause_after_admission_checks = Some(1);
+        let response = send_get(&fixture, "/paused-later").await;
+        assert!(response.line.contains("412"), "{response:?}");
+        let state = fixture.seen.lock().unwrap();
+        assert_eq!(state.admission_checks, 2);
+        assert_eq!(state.authority_checks, 1);
+        assert_no_policy_or_origin(&state);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pre_reservation_recheck_denies_a_stale_manifest_digest() {
+    timeout(LIMIT, async {
+        let fixture = Fixture::start(None, false).await;
+        fixture.seen.lock().unwrap().stale_authority_after = Some(1);
+        let response = send_get(&fixture, "/stale").await;
+        assert!(response.line.contains("503"), "{response:?}");
+        let state = fixture.seen.lock().unwrap();
         assert_eq!(state.authority_checks, 2);
-        assert!(state.evaluations.is_empty());
-        assert!(state.receipts.is_empty());
-        assert!(state.origins.is_empty());
-        assert_eq!(state.origin_connections, 0);
+        assert_no_policy_or_origin(&state);
     })
     .await
     .unwrap();
@@ -840,23 +913,6 @@ async fn evidence_or_audit_failure_with_final_origin_status_still_settles_exactl
 }
 
 #[tokio::test]
-async fn legacy_5xx_blocks_new_admission_while_evidence_is_pending() {
-    timeout(LIMIT, async {
-        let fixture = Fixture::start(None, false).await;
-        {
-            let mut state = fixture.seen.lock().unwrap();
-            state.origin_status = Some(503);
-            state.hold_evidence = true;
-        }
-        let proxy = fixture.proxy;
-        let origin = fixture.origin;
-        let first = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(proxy).await.unwrap();
-            stream.write_all(format!("GET http://{origin}/first HTTP/1.1\r\nHost: {origin}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-            read_wire(&mut BufReader::new(stream)).await
-        });
-        loop {
-            if fixture.seen.lock().unwrap().evidence_started {
 async fn committed_halt_after_policy_allow_cancels_before_origin_connection() {
     timeout(LIMIT, async {
         let fixture = Fixture::start(None, false).await;
@@ -871,49 +927,6 @@ async fn committed_halt_after_policy_allow_cancels_before_origin_connection() {
             }
             tokio::task::yield_now().await;
         }
-
-        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
-        stream.write_all(format!("GET http://{}/second HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",fixture.origin,fixture.origin).as_bytes()).await.unwrap();
-        let denied = read_wire(&mut BufReader::new(stream)).await;
-        assert!(denied.line.contains("503"), "{denied:?}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&denied.body).unwrap()["reason"],
-            "POLICY_COMPLETION_UNAVAILABLE"
-        );
-        {
-            let state = fixture.seen.lock().unwrap();
-            assert_eq!(state.evaluations.len(), 1);
-            assert_eq!(state.origin_connections, 1);
-            assert_eq!(state.completions, 0);
-        }
-
-        let release = {
-            let mut state = fixture.seen.lock().unwrap();
-            state.hold_evidence = false;
-            state.evidence_release.clone()
-        };
-        release.notify_one();
-        let response = first.await.unwrap();
-        assert!(response.line.contains("503"), "{response:?}");
-        assert_eq!(response.body, b"origin-response");
-
-        {
-            let mut state = fixture.seen.lock().unwrap();
-            assert_eq!(state.completions, 1);
-            assert_eq!(state.bucket["errors_5xx"], 1);
-            state.origin_status = Some(200);
-        }
-        let mut stream = TcpStream::connect(fixture.proxy).await.unwrap();
-        stream.write_all(format!("GET http://{}/resumed HTTP/1.1\r\nHost: {}\r\nX-Security-Assessment-ID: {ID}\r\nConnection: close\r\n\r\n",fixture.origin,fixture.origin).as_bytes()).await.unwrap();
-        let resumed = read_wire(&mut BufReader::new(stream)).await;
-        assert!(resumed.line.contains("200"), "{resumed:?}");
-        assert_eq!(resumed.body, b"origin-response");
-        let state = fixture.seen.lock().unwrap();
-        assert_eq!(state.evaluations.len(), 2);
-        assert_eq!(state.origin_connections, 2);
-        assert_eq!(state.completions, 2);
-        assert_eq!(state.bucket["errors_5xx"], 1);
-        assert!(state.receipts.is_empty());
         let state = fixture.seen.lock().unwrap();
         assert_eq!(state.origin_connections, 0, "durable halt reached the origin");
         assert!(state.receipts.is_empty(), "cancelled reservation retained a worker");

@@ -24,8 +24,6 @@ use tokio::{
 use uuid::Uuid;
 
 pub const ID: &str = "fb66cc64-81d2-4a0e-94db-324575c967c1";
-const PLAN_ID: &str = "4a39f7b5-a07a-47b9-b449-f20c2b7994d1";
-const PLAN_HASH: &str = "abababababababababababababababababababababababababababababababab";
 pub const LIMIT: Duration = Duration::from_secs(15);
 pub const REQUEST: &[u8] = b"\x00\xffrequest\r\n\x80";
 pub const RESPONSE: &[u8] = b"\x00\xferesponse\r\n\x81";
@@ -180,6 +178,23 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
             let (status, body, drop_ack, hold) = {
                 let mut state = seen.lock().unwrap();
                 match kind {
+                    "state"
+                        if wire.line.contains("/state ")
+                            || wire.line.contains("/validation-admission ") =>
+                    {
+                        headers.push(("X-Killswitch-Epoch", "0".into()));
+                        (
+                            200,
+                            json!({"state":"CONTROLLED_VALIDATION","approval":{
+                                "plan_id":"bf5af540-147a-4976-844b-3f2b3ce5e4fd",
+                                "plan_hash":"ab".repeat(32),"action":{}
+                            }})
+                            .to_string()
+                            .into_bytes(),
+                            false,
+                            false,
+                        )
+                    }
                     "state" if wire.line.contains("/authority ") => {
                         assert_eq!(
                             wire.header("Authorization"),
@@ -193,32 +208,6 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                             })
                             .to_string()
                             .into_bytes(),
-                                "state":"EVIDENCE_VERIFICATION",
-                                "roe_manifest_hash":state.manifest_hash.clone(),
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        false,
-                        false,
-                    ),
-                    "state" if wire.line.contains("/active-plan ") => (
-                        200,
-                        json!({"plan":{"id":PLAN_ID},"approved_plan_hash":PLAN_HASH})
-                            .to_string()
-                            .into_bytes(),
-                        false,
-                        false,
-                    ),
-                    "state" if wire.line.contains("/state ") || wire.line.contains("/validation-admission ") => {
-                        headers.push(("X-Killswitch-Epoch", "0".into()));
-                        (
-                            200,
-                            json!({"state":"CONTROLLED_VALIDATION","approval":{
-                                "plan_id":"bf5af540-147a-4976-844b-3f2b3ce5e4fd",
-                                "plan_hash":"ab".repeat(32),"action":{}
-                            }})
-                                .to_string()
-                                .into_bytes(),
                             false,
                             false,
                         )
@@ -284,11 +273,11 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                     }
                     "policy" => {
                         assert_eq!(wire.line, "POST /evaluate HTTP/1.1");
-                        let evaluation: Value = serde_json::from_slice(&wire.body).unwrap();
                         assert_eq!(
                             wire.header("Authorization"),
                             Some(b"Bearer delivery-fixture".as_slice())
                         );
+                        let evaluation: Value = serde_json::from_slice(&wire.body).unwrap();
                         state.evaluations += 1;
                         let receipt = Uuid::new_v4().to_string();
                         state.receipts.insert(receipt.clone());
@@ -300,7 +289,10 @@ async fn control(listener: TcpListener, kind: &'static str, seen: Seen) {
                         ));
                         headers.push((
                             "X-Policy-Plan-Hash",
-                            evaluation["approved_plan_hash"].as_str().unwrap().to_owned(),
+                            evaluation["approved_plan_hash"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
                         ));
                         (
                             200,

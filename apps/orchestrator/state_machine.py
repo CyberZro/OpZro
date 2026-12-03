@@ -24,17 +24,11 @@ class Reason(StrEnum):
     PLAN_BINDING_REQUIRED = "PLAN_BINDING_REQUIRED"
     PLAN_NOT_FOUND = "PLAN_NOT_FOUND"
     PLAN_HASH_MISMATCH = "PLAN_HASH_MISMATCH"
+    PLAN_ACTION_REQUIRED = "PLAN_ACTION_REQUIRED"
+    PLAN_APPROVAL_INVALID = "PLAN_APPROVAL_INVALID"
     ROE_BINDING_REQUIRED = "ROE_BINDING_REQUIRED"
     ROE_MANIFEST_NOT_FOUND = "ROE_MANIFEST_NOT_FOUND"
     ROE_MANIFEST_HASH_MISMATCH = "ROE_MANIFEST_HASH_MISMATCH"
-    PLAN_ACTION_REQUIRED = "PLAN_ACTION_REQUIRED"
-    PLAN_APPROVAL_INVALID = "PLAN_APPROVAL_INVALID"
-    PLAN_NOT_ACTIVE = "PLAN_NOT_ACTIVE"
-    ROE_BINDING_REQUIRED = "ROE_BINDING_REQUIRED"
-    ROE_MANIFEST_NOT_FOUND = "ROE_MANIFEST_NOT_FOUND"
-    ROE_MANIFEST_HASH_MISMATCH = "ROE_MANIFEST_HASH_MISMATCH"
-    PLAN_ACTION_REQUIRED = "PLAN_ACTION_REQUIRED"
-    PLAN_APPROVAL_INVALID = "PLAN_APPROVAL_INVALID"
     TRANSITION_UNAVAILABLE = "TRANSITION_UNAVAILABLE"
     CALLER_NOT_AUTHORIZED = "CALLER_NOT_AUTHORIZED"
 
@@ -98,11 +92,10 @@ def require_review_transition(
     if (source, target) not in ALLOWED_TRANSITIONS:
         raise TransitionDenied(Reason.ILLEGAL_TRANSITION, 409)
     # Active validation remains fail-closed while the operator/cockpit approval
-    # workflow is incomplete. A valid signature or plan binding must not turn
-    # this deferred edge into an executable admission authority.
+    # workflow is incomplete (ADR-0021). A valid signature or plan binding must
+    # not turn this deferred edge into an executable admission authority.
     if target == EngagementState.CONTROLLED_VALIDATION:
         raise TransitionDenied(Reason.TRANSITION_UNAVAILABLE, 403)
-    signature_required = target in HUMAN_ONLY_TARGET_STATES
     # Human attribution is authentication, not an unsigned request-body label.
     # Workload authentication for non-human actors is enforced at the HTTP boundary.
     signature_required = target in HUMAN_ONLY_TARGET_STATES or event.actor_type == ActorType.HUMAN_OPERATOR

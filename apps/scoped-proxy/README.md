@@ -2,13 +2,6 @@
 
 Run the proxy on the trusted service network. Its operator-provisioned inputs are
 `ORCHESTRATOR_URL`, `POLICY_URL`, `EVIDENCE_URL`, `REDIS_URL`, `M4_AUDIT_TOKEN`,
-`M4_KILLSWITCH_TOKEN`, and `SCOPED_PROXY_WORKSPACE_DIR`. The killswitch token is
-a dedicated bearer credential accepted only by M2's emergency-stop paths; do
-not reuse the audit token. `SCOPED_PROXY_LISTEN` defaults to
-`127.0.0.1:8080`. Admission stays closed until the Redis killswitch subscription
-is acknowledged. Each plaintext request and CONNECT supplies exactly one
-`X-Security-Assessment-ID`. Decrypted requests inherit the CONNECT engagement;
-conflicting or duplicate inner IDs are rejected.
 `M4_KILLSWITCH_TOKEN`, `SCOPED_PROXY_WORKSPACE_DIR`, and `SCOPED_PROXY_CLIENT_PUBLIC_KEYS`.
 `SCOPED_PROXY_LISTEN` defaults to `127.0.0.1:8080`. Admission stays closed until
 the Redis killswitch subscription is acknowledged. Each plaintext request and
@@ -52,20 +45,20 @@ The registry owner verifies RoE authorization before provisioning, following
 M3's existing registry contract. Provision M3 accounting once through
 `AccountStore.initialize`. The proxy loads manifests and origin roots at startup;
 restart it after changing those files. M3 still checks its current registry and
-authenticated M2 authority on every admission. M4 independently compares the
-workspace digest with that authority before requesting M3 policy. A missing,
-invalid, stale, or mismatched workspace fails closed.
-
-Active validation remains paused. A matching digest does not authorize
-`CONTROLLED_VALIDATION`: M4 rejects that state at the listener and repeats the
-authenticated digest-bearing authority check immediately before M3 evaluation,
-so no policy reservation or origin connection can be created through a stale
-listener decision. Post-lock non-active state checks remain available for
-evidence, remediation, reporting, and teardown workflows.
 engagement state on every admission. M4 authenticates each admission and
 settlement to M3 with `M4_AUDIT_TOKEN`; missing credentials fail startup and are
 never sent as an unauthenticated policy request. A missing or invalid workspace
 fails closed.
+
+Every admission first reads M2's `validation-admission` authority. Under the
+ADR-0021 temporary pause it answers 423 for every engagement, and M4 refuses
+both HTTP and CONNECT with 412 before contacting M3 or an origin. When admission
+is open, M4 additionally reads the authenticated M2 `authority` endpoint with
+`M4_AUDIT_TOKEN` and requires the same state together with exactly the
+workspace's provisioned manifest digest (ADR-0021 active RoE manifest binding).
+An absent, null, stale, malformed, or mismatched digest fails closed. M4 repeats
+this check immediately before asking M3 to reserve capacity, so a stale listener
+decision cannot create a policy reservation or an origin connection.
 
 For active validation, M4 resolves M2's current hash-bound plan after the request
 body is bounded. It canonicalizes the actual scheme, normalized authority with
@@ -73,8 +66,9 @@ explicit port, method, raw path and query, sorted end-to-end caller headers, and
 body SHA-256. M3 receives those fields plus the plan ID and row hash and denies
 any difference from the human-approved action before reservation. Transport-only
 headers are excluded because M4 removes or deterministically regenerates them.
-Immediately before origin work, M4 requires M2 to return the same plan identity
-and the reservation's killswitch epoch, closing state-cycle races.
+Immediately before origin work, M4 reads `validation-admission` again and
+requires the same plan identity and the reservation's killswitch epoch, closing
+state-cycle races.
 
 Plain HTTP uses absolute-form request targets. CONNECT requires an explicit
 host and port; decrypted requests stay bound to that authority and engagement.
@@ -83,16 +77,6 @@ retries, and HTTP upgrades are disabled. Request and response bodies are bounded
 to 1 MiB each; oversized or incomplete exchanges produce an error instead of an
 unchecked response. Existing opaque-tunnel classification and closure rules
 remain in `src/tls.rs`.
-
-Before policy evaluation, the proxy buffers the bounded request body and builds
-the exact action identity used by M3: method, scheme, normalized authority with
-explicit port, unchanged path/query, sorted lowercase end-to-end header names
-with raw values encoded as hexadecimal, and body SHA-256. Proxy-managed `Host`,
-`Content-Length`, `Connection`, and attribution headers are deterministic and
-excluded from the approved header list. M4 resolves the current ledger-bound
-plan from M2 and includes its ID and row hash in the policy request. M3 repeats
-that lookup and denies any stale binding or action mismatch before returning a
-reservation; the origin socket is opened only after that reservation.
 
 In synchronous compatibility mode, before returning an origin response the proxy uploads its forwarded request
 and response metadata and exact entity-body bytes as a JSON artifact with

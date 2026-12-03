@@ -1,5 +1,6 @@
 """Governed engagement progression, audit journal, and emergency stop API."""
 
+import asyncio
 import json
 import os
 import secrets
@@ -12,7 +13,6 @@ from uuid import UUID
 
 from contracts.events import ActorType, AuditEvent, EngagementState, Sha256Hex, TransitionEvent
 from contracts.ledger import LedgerRecord
-from contracts.plans import ValidationPlan
 from contracts.plans import ActivePlan
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -25,17 +25,16 @@ from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 from pydantic import BaseModel, Field
 from redis import Redis
 from redis.exceptions import RedisError
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from audit_delivery import AuditDelivery, AuditOutbox, QueuedAudit, audit_receipt, lock_engagement
 from deps import Services, services
 from engagements import router as engagements_router
 from finding_promotions import router as finding_promotions_router
 from ledger import (
-    AuditReplayConflict, EngagementNotFound, get_active_plan, get_state, halt_engagement, read_ledger,
-    AuditReplayConflict, EngagementNotFound, get_authority, get_state, halt_engagement, read_ledger,
-    record_audit_event, record_review_transition,
-    AuditReplayConflict, EngagementNotFound, get_control_authority, get_killswitch_control,
-    halt_engagement, read_ledger, record_audit_event, record_review_transition,
+    AuditReplayConflict, EngagementNotFound, get_authority, get_control_authority,
+    get_killswitch_control, halt_engagement, read_ledger, record_audit_event,
+    record_review_transition,
 )
 from signatures import load_operator_public_keys
 from state_machine import Reason, TransitionDenied, require_engagement_id, require_review_transition
@@ -50,16 +49,6 @@ Resources = Annotated[Services, Depends(services)]
 class StateResponse(BaseModel):
     state: EngagementState
     approval: ActivePlan | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class AuthorityResponse(BaseModel):
-    state: EngagementState
-    roe_manifest_hash: Sha256Hex | None
-
-
-class ActivePlanResponse(BaseModel):
-    plan: ValidationPlan
-    approved_plan_hash: str
 
 
 class AuthorityResponse(BaseModel):
@@ -123,6 +112,100 @@ def publish_killswitch_control(
     return isinstance(result, int) and result == 1
 
 
+# The largest RoE manifest document the scoped proxy loads (transport.rs MAX_MANIFEST).
+# Every other request body this API accepts is a few kilobytes.
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+REQUEST_BODY_TIMEOUT_SECONDS = 10
+
+
+class RequestBodyRejected(HTTPException):
+    """Abort body intake. FastAPI re-raises HTTPException from body parsing unchanged."""
+
+
+class RequestBodyLimitMiddleware:
+    """Bound HTTP request bodies before Starlette can accumulate or decode them.
+
+    Routes parse JSON bodies before any handler-level authentication runs, so the
+    bound applies to every request ahead of routing.
+    """
+
+    def __init__(
+        self, app: ASGIApp, *, max_bytes: int = MAX_REQUEST_BODY_BYTES,
+        timeout_seconds: float = REQUEST_BODY_TIMEOUT_SECONDS,
+    ) -> None:
+        if max_bytes < 1 or timeout_seconds <= 0:
+            raise ValueError("request body limits must be positive")
+        self.app = app
+        self.max_bytes = max_bytes
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _content_length(scope: Scope) -> int | None:
+        values = [
+            value for name, value in scope.get("headers", [])
+            if name.lower() == b"content-length"
+        ]
+        if len(values) != 1:
+            return None
+        try:
+            return int(values[0])
+        except ValueError:
+            # The cumulative counter remains authoritative for absent,
+            # malformed, duplicated, or misleading declarations.
+            return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if (declared := self._content_length(scope)) is not None and declared > self.max_bytes:
+            await JSONResponse(
+                status_code=413, content={"detail": "REQUEST_BODY_TOO_LARGE"},
+            )(scope, receive, send)
+            return
+
+        received = 0
+        complete = False
+        deadline = asyncio.get_running_loop().time() + self.timeout_seconds
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal complete, received
+            if complete:
+                return await receive()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise RequestBodyRejected(408, "REQUEST_BODY_TIMEOUT")
+            try:
+                async with asyncio.timeout(remaining):
+                    message = await receive()
+            except TimeoutError:
+                raise RequestBodyRejected(408, "REQUEST_BODY_TIMEOUT") from None
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if len(chunk) > self.max_bytes - received:
+                    raise RequestBodyRejected(413, "REQUEST_BODY_TOO_LARGE")
+                received += len(chunk)
+                complete = not message.get("more_body", False)
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except RequestBodyRejected as exc:
+            if response_started:
+                raise
+            await JSONResponse(
+                status_code=exc.status_code, content={"detail": exc.detail},
+            )(scope, receive, send)
+
+
 async def validate_audit_wire(request: Request) -> None:
     """Keep loss of numeric precision or duplicate fields out of the immutable journal."""
     def distinct_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -149,6 +232,7 @@ def create_app(
     m4_audit_token: str | None = None, audit_outbox_path: str | None = None,
     transition_callers: tuple[TransitionCaller, ...] | None = None,
     m4_killswitch_token: str | None = None, operator_killswitch_token: str | None = None,
+    operator_roe_draft_token: str | None = None,
 ) -> FastAPI:
     keys = dict(trusted_public_keys) if trusted_public_keys is not None else load_operator_public_keys()
     audit_token = m4_audit_token if m4_audit_token is not None else os.getenv("M4_AUDIT_TOKEN")
@@ -161,6 +245,8 @@ def create_app(
         )
         if token
     )
+    draft_token = (operator_roe_draft_token if operator_roe_draft_token is not None
+                   else os.getenv("OPERATOR_ROE_DRAFT_TOKEN"))
     outbox_path = audit_outbox_path or os.getenv("ORCHESTRATOR_AUDIT_OUTBOX")
     callers = validate_transition_callers(
         transition_callers if transition_callers is not None else load_transition_callers()
@@ -226,6 +312,9 @@ def create_app(
                         outbox.close()
 
     app = FastAPI(lifespan=lifespan)
+    # Read by engagements.authenticate_draft_writer; None rejects every draft replacement.
+    app.state.roe_draft_token = draft_token.encode() if draft_token else None
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.include_router(engagements_router)
     app.include_router(finding_promotions_router)
 
@@ -267,26 +356,6 @@ def create_app(
             status_code=423, content={"reason": "ACTIVE_VALIDATION_PAUSED"},
             headers={"Cache-Control": "no-store"},
         )
-
-    @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
-    def authority(id: UUID, resources: Resources) -> AuthorityResponse:
-        with resources.database.connection() as conn:
-            state, manifest_hash = get_authority(conn, id)
-        return AuthorityResponse(state=state, roe_manifest_hash=manifest_hash)
-
-    @app.get(
-        "/engagements/{id}/active-plan",
-        responses={
-            403: {"model": TransitionError, "description": "Stored plan approvals are invalid."},
-            404: {"model": TransitionError, "description": "Unknown engagement."},
-            409: {"model": TransitionError, "description": "No unchanged plan is active."},
-            422: {"model": TransitionError, "description": "The active row lacks an exact action."},
-        },
-    )
-    def active_plan(id: UUID, resources: Resources) -> ActivePlanResponse:
-        with resources.database.connection() as conn:
-            plan, digest = get_active_plan(conn, id, keys)
-        return ActivePlanResponse(plan=plan, approved_plan_hash=digest)
 
     @app.get("/engagements/{id}/authority", dependencies=[Depends(authenticate_m4)])
     def authority(id: UUID, resources: Resources) -> AuthorityResponse:
@@ -392,11 +461,6 @@ def create_app(
             return local
         raise HTTPException(404, "Unknown audit event")
 
-    def stop_engagement(
-        id: UUID, resources: Services, request: Request,
-        bearer: HTTPAuthorizationCredentials | None,
-    ) -> StopResponse:
-        authenticate_killswitch(request, bearer)
     def stop_engagement(id: UUID, resources: Services) -> StopResponse:
         with resources.database.connection() as conn:
             digest = halt_engagement(conn, id)
@@ -421,41 +485,20 @@ def create_app(
         return stop_engagement(id, resources)
 
     @app.post(
-        "/engagements/{id}/killswitch",
-        responses={401: {"description": "Invalid emergency-stop credential"}},
-    )
-    def killswitch(
-        id: UUID, resources: Resources, request: Request,
-        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-    ) -> StopResponse:
-        return stop_engagement(id, resources, request, bearer)
-
-    @app.post(
         "/engagements/{id}/transition",
         responses={
-            401: {"description": "A halt event requires an emergency-stop credential."},
             401: {"description": "A non-human caller credential is missing or invalid."},
             403: {
                 "model": TransitionError,
-                "description": "A transition or plan-approval signature is missing or invalid.",
+                "description": (
+                    "The authenticated caller scope, a required transition signature, "
+                    "or a stored plan approval signature is missing or invalid, or "
+                    "active validation is paused."
+                ),
             },
             404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
-            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or incomplete plan action/binding."},
-                "description": "A required human signature is missing or invalid, an optional signature is invalid, or active validation is paused.",
-            },
-            404: {"model": TransitionError, "description": "Unknown engagement, RoE manifest, or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale binding hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, or missing binding."},
-                "description": "A transition or stored plan approval signature is missing or invalid.",
-                "description": "The authenticated caller scope or a required transition signature is invalid.",
-            },
-            404: {"model": TransitionError, "description": "Unknown engagement or approved plan."},
-            409: {"model": TransitionError, "description": "Illegal edge, stale state or plan hash, or reused event ID."},
-            422: {"model": TransitionError, "description": "Invalid event, mismatched engagement ID, missing plan binding, or missing exact action."},
+            409: {"model": TransitionError, "description": "Illegal edge, stale state, stale plan or RoE manifest hash, or reused event ID."},
+            422: {"model": TransitionError, "description": "Invalid event or stored manifest, mismatched engagement ID, missing plan or RoE binding, or missing exact action."},
         },
     )
     def transition(
@@ -464,17 +507,13 @@ def create_app(
     ) -> ReviewResponse | StopResponse:
         """Apply an allowed transition and append its audit record atomically.
 
-        Entry to ROE_LOCKED, CONTROLLED_VALIDATION, and COMPLETED_ARCHIVED
-        requires a trusted human signature, including manual reset after a halt.
-        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
-        Entry to ROE_LOCKED and COMPLETED_ARCHIVED requires a trusted human
-        signature, including manual reset after a halt. Entry to
-        CONTROLLED_VALIDATION remains fail-closed with TRANSITION_UNAVAILABLE.
-        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Every human-attributed event requires its trusted operator signature.
         AI_AGENT and SYSTEM events require a bearer identity scoped to the exact
         actor, engagement, and edge. Entry to ROE_LOCKED, CONTROLLED_VALIDATION,
         and COMPLETED_ARCHIVED remains human-only, including reset after a halt.
+        Entry to CONTROLLED_VALIDATION remains fail-closed with
+        TRANSITION_UNAVAILABLE while active validation is paused (ADR-0021).
+        Entry to ROE_LOCKED also binds the exact stored RoE manifest digest.
         Entry to CONTROLLED_VALIDATION also binds the approval to the stored
         plan in this engagement via approved_plan_id and approved_plan_hash.
         Applied transition event IDs cannot be reused within an engagement.
@@ -496,7 +535,6 @@ def create_app(
                 require_review_transition(event, keys)
                 authenticate_killswitch(request, bearer)
             require_engagement_id(id, event)
-            return stop_engagement(id, resources, request, bearer)
             return stop_engagement(id, resources)
         with resources.database.connection() as conn:
             digest = record_review_transition(conn, id, event, keys)

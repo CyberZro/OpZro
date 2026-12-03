@@ -42,9 +42,6 @@ use crate::{
     deny,
     evidence_client::EvidenceClient,
     policy_client::{BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest},
-    policy_client::{
-        BoundManifest, EvaluationError, PolicyClient, PolicyHeader, PolicyRequest,
-    },
     stop_response,
 };
 
@@ -93,7 +90,6 @@ impl Timing {
             if matches!(
                 phase,
                 "state"
-                    | "plan"
                     | "admission_lock"
                     | "evaluate"
                     | "killswitch_epoch"
@@ -371,18 +367,16 @@ impl Transport {
     pub fn provisioned(&self, id: Uuid) -> bool {
         self.workspaces.contains_key(&id) && self.evidence.is_some()
     }
-    pub fn manifest_digest(&self, id: Uuid) -> Option<&str> {
-        self.workspaces
-            .get(&id)
-            .map(|workspace| workspace.manifest.digest())
-    }
-    pub fn evidence(&self) -> Option<&EvidenceClient> {
-        self.evidence.as_ref()
     pub fn rejection_outbox(&self) -> Option<&Outbox> {
         self.rejection_outbox.as_ref()
     }
     pub fn engagements(&self) -> Vec<Uuid> {
         self.workspaces.keys().copied().collect()
+    }
+    pub fn manifest_digest(&self, id: Uuid) -> Option<&str> {
+        self.workspaces
+            .get(&id)
+            .map(|workspace| workspace.manifest.digest())
     }
 
     /// State has already been checked by the listener; TLS inner requests use
@@ -496,7 +490,6 @@ impl Transport {
         parts.headers.remove(header::HOST);
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove("x-security-assessment-id");
-        let policy_headers = policy_headers(&parts.headers);
         let policy_headers = canonical_headers(&parts.headers);
         parts.headers.insert(
             "x-security-assessment-id",
@@ -567,7 +560,8 @@ impl Transport {
         }
         // Recheck M2 immediately before asking M3 to reserve capacity. The
         // listener check can become stale while a request body or DNS answer is
-        // pending; a matching CONTROLLED_VALIDATION digest remains paused here.
+        // pending. The validation-admission pause (ADR-0021) and the exact
+        // provisioned manifest digest are both re-proved here.
         let phase_started = Instant::now();
         let state = tokio::select! {
             biased;
@@ -590,40 +584,12 @@ impl Transport {
         let timestamp = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .expect("UTC timestamp");
-        let phase_started = Instant::now();
-        let approved_plan = tokio::select! {
-            biased;
-            () = self.breaker.wait_blocked(id) => return stop_response(&self.breaker),
-            result = Timing::measure_work(&timing, self.policy.active_plan(id)) => match result {
-                Ok(binding) => binding,
-                Err(crate::policy_client::StateError::PreconditionFailed) => {
-                    return deny(StatusCode::PRECONDITION_FAILED, "PLAN_NOT_ACTIVE");
-                }
-                Err(crate::policy_client::StateError::Unavailable) => {
-                    return deny(StatusCode::SERVICE_UNAVAILABLE, "PLAN_UNAVAILABLE");
-                }
-            }
-        };
-        Timing::record(&timing, "plan", phase_started);
-        let authority = if destination.host.contains(':') {
-            format!("[{}]:{}", destination.host, destination.port)
-        } else {
-            format!("{}:{}", destination.host, destination.port)
-        };
-        let body_sha256 = format!("{:x}", Sha256::digest(&body));
         let policy_request = PolicyRequest {
             method: parts.method.as_str(),
-            scheme: destination.url.scheme(),
-            authority: &authority,
             host: &destination.host,
             ip,
             path: &destination.path,
-            path_and_query: &destination.path_and_query,
-            headers: &policy_headers,
-            body_sha256: &body_sha256,
             ts: &timestamp,
-            approved_plan_id: approved_plan.id,
-            approved_plan_hash: &approved_plan.digest,
             scheme: destination.url.scheme(),
             authority: &authority,
             path_and_query: &destination.path_and_query,
@@ -1194,17 +1160,6 @@ fn headers_size(headers: &HeaderMap) -> usize {
         .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
         .sum()
 }
-fn policy_headers(headers: &HeaderMap) -> Vec<PolicyHeader> {
-    let mut values = headers
-        .iter()
-        .map(|(name, value)| PolicyHeader {
-            name: name.as_str().to_owned(),
-            value_hex: hex(value.as_bytes()),
-        })
-        .collect::<Vec<_>>();
-    // Stable sorting canonicalizes names without losing repeated-value order.
-    values.sort_by(|left, right| left.name.cmp(&right.name));
-    values
 
 fn canonical_headers(headers: &HeaderMap) -> Vec<PolicyHeader> {
     let mut names: Vec<_> = headers.keys().map(|name| name.as_str()).collect();
@@ -1239,9 +1194,10 @@ fn exact_request_digest(
         "path_and_query": path_and_query,
         "scheme": scheme,
     });
-    format!("{:x}", Sha256::digest(
-        serde_json::to_vec(&envelope).expect("bounded request envelope serializes")
-    ))
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&envelope).expect("bounded request envelope serializes"))
+    )
 }
 fn record_headers_hex(headers: &HeaderMap) -> Value {
     json!(
@@ -1304,7 +1260,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.path, "/safe");
-        assert_eq!(parsed.path_and_query, "/safe?sample=1%202");
         assert_eq!(parsed.url.query(), Some("sample=1%202"));
     }
 
@@ -1316,7 +1271,12 @@ mod tests {
         }];
         let body = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let digest = exact_request_digest(
-            "https", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+            "https",
+            "api.example.com:443",
+            "POST",
+            "/validate?case=1",
+            &headers,
+            body,
         );
         assert_eq!(
             digest,
@@ -1324,22 +1284,51 @@ mod tests {
         );
         for changed in [
             exact_request_digest(
-                "http", "api.example.com:443", "POST", "/validate?case=1", &headers, body,
+                "http",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=1",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:8443", "POST", "/validate?case=1", &headers, body,
+                "https",
+                "api.example.com:8443",
+                "POST",
+                "/validate?case=1",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "PUT", "/validate?case=1", &headers, body,
+                "https",
+                "api.example.com:443",
+                "PUT",
+                "/validate?case=1",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "POST", "/validate?case=2", &headers, body,
+                "https",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=2",
+                &headers,
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "POST", "/validate?case=1", &[], body,
+                "https",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=1",
+                &[],
+                body,
             ),
             exact_request_digest(
-                "https", "api.example.com:443", "POST", "/validate?case=1", &headers,
+                "https",
+                "api.example.com:443",
+                "POST",
+                "/validate?case=1",
+                &headers,
                 &"11".repeat(32),
             ),
         ] {
@@ -1356,9 +1345,18 @@ mod tests {
         assert_eq!(
             canonical_headers(&headers),
             vec![
-                PolicyHeader { name: "x-alpha".into(), value_hex: "73616665".into() },
-                PolicyHeader { name: "x-zeta".into(), value_hex: "6669727374".into() },
-                PolicyHeader { name: "x-zeta".into(), value_hex: "7365636f6e64".into() },
+                PolicyHeader {
+                    name: "x-alpha".into(),
+                    value_hex: "73616665".into()
+                },
+                PolicyHeader {
+                    name: "x-zeta".into(),
+                    value_hex: "6669727374".into()
+                },
+                PolicyHeader {
+                    name: "x-zeta".into(),
+                    value_hex: "7365636f6e64".into()
+                },
             ]
         );
     }
@@ -1405,23 +1403,6 @@ mod tests {
         second.insert("x-observed", HeaderValue::from_bytes(&[0x81]).unwrap());
         assert_eq!(record_headers(&first), record_headers(&second));
         assert_ne!(record_headers_hex(&first), record_headers_hex(&second));
-    }
-
-    #[test]
-    fn policy_headers_bind_raw_values_in_canonical_order() {
-        let mut headers = HeaderMap::new();
-        headers.append("x-z", HeaderValue::from_bytes(&[0x81]).unwrap());
-        headers.append("authorization", HeaderValue::from_static("Bearer test"));
-        assert_eq!(
-            policy_headers(&headers),
-            vec![
-                PolicyHeader {
-                    name: "authorization".into(),
-                    value_hex: "4265617265722074657374".into(),
-                },
-                PolicyHeader { name: "x-z".into(), value_hex: "81".into() },
-            ]
-        );
     }
 
     #[test]

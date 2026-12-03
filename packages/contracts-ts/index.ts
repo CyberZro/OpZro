@@ -18,8 +18,6 @@ export type Contract =
   | Finding
   | WorkflowTask
   | ValidationPlan
-  | ApprovedAction
-  | ApprovedHeader;
   | ActivePlan;
 export type EngagementState =
   | "INIT_SCOPING"
@@ -172,7 +170,6 @@ export interface ValidationPlan {
   engagement_id: string;
   blast_radius: BlastRadius;
   approved_action?: ApprovedAction | null;
-  action_digest?: string | null;
   approver_sig?: Ed25519Signature | null;
   second_approver_sig?: Ed25519Signature | null;
 }
